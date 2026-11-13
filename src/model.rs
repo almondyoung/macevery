@@ -153,16 +153,16 @@ pub struct FileRecord {
 impl FileRecord {
     pub fn new(path: String, kind: FileKind, indexed_at: i64) -> Self {
         let path_ref = Path::new(&path);
-        let path_lower = path.to_lowercase();
+        let path_lower = crate::unicode::fold_for_search(&path).into_owned();
         let basename = path_ref
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
-        let basename_lower = basename.to_lowercase();
+        let basename_lower = crate::unicode::fold_for_search(&basename).into_owned();
         let ext_lower = path_ref
             .extension()
             .and_then(|value| value.to_str())
-            .map(|value| value.to_lowercase())
+            .map(|value| crate::unicode::fold_for_search(value).into_owned())
             .filter(|value| !value.is_empty());
 
         Self {
@@ -227,12 +227,34 @@ impl SearchOptions {
     pub fn normalized_at(&self, now: i64) -> Self {
         let mut out = self.clone();
         let mut query_terms = Vec::new();
-        let mut ext_filters = self.ext_filters.clone();
-        let mut excluded_ext_filters = self.excluded_ext_filters.clone();
+        let mut ext_filters = self
+            .ext_filters
+            .iter()
+            .map(|ext| crate::unicode::fold_for_search(ext).into_owned())
+            .collect::<Vec<_>>();
+        let mut excluded_ext_filters = self
+            .excluded_ext_filters
+            .iter()
+            .map(|ext| crate::unicode::fold_for_search(ext).into_owned())
+            .collect::<Vec<_>>();
         let mut kind_filters = self.kind_filters.clone();
         let mut excluded_kind_filters = self.excluded_kind_filters.clone();
-        let mut path_filters = self.path_filters.clone();
-        let mut excluded_path_filters = self.excluded_path_filters.clone();
+        let mut path_filters = self
+            .path_filters
+            .iter()
+            .map(|filter| PathFilter {
+                value: crate::unicode::fold_for_search(&filter.value).into_owned(),
+                mode: filter.mode.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut excluded_path_filters = self
+            .excluded_path_filters
+            .iter()
+            .map(|filter| PathFilter {
+                value: crate::unicode::fold_for_search(&filter.value).into_owned(),
+                mode: filter.mode.clone(),
+            })
+            .collect::<Vec<_>>();
 
         if let Some(ext) = &self.ext {
             push_unique(&mut ext_filters, normalize_ext(ext));
@@ -354,7 +376,7 @@ fn parse_inline_filter(token: &str, now: i64) -> InlineFilter {
         },
         "path" | "in" => {
             let filter = PathFilter {
-                value: value.to_lowercase(),
+                value: crate::unicode::fold_for_search(value).into_owned(),
                 mode: PathFilterMode::Contains,
             };
             if negated {
@@ -365,7 +387,7 @@ fn parse_inline_filter(token: &str, now: i64) -> InlineFilter {
         }
         "part" | "segment" | "component" | "parent" => {
             let filter = PathFilter {
-                value: value.to_lowercase(),
+                value: crate::unicode::fold_for_search(value).into_owned(),
                 mode: PathFilterMode::Component,
             };
             if negated {
@@ -427,8 +449,8 @@ fn split_filter_values(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalize_ext(value: &str) -> String {
-    value.trim().trim_start_matches('.').to_lowercase()
+pub(crate) fn normalize_ext(value: &str) -> String {
+    crate::unicode::fold_for_search(value.trim().trim_start_matches('.')).into_owned()
 }
 
 fn push_unique<T: Eq>(values: &mut Vec<T>, value: T) {

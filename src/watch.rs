@@ -718,9 +718,9 @@ mod macos_impl {
         }
         let mut targets = Vec::new();
         for root in roots {
-            if path.starts_with(root) {
+            if crate::unicode::path_starts_with_nfc(path, root) {
                 targets.push(path.to_string_lossy().into_owned());
-            } else if root.starts_with(path) {
+            } else if crate::unicode::path_starts_with_nfc(root, path) {
                 targets.push(root.to_string_lossy().into_owned());
             }
         }
@@ -1632,9 +1632,9 @@ mod macos_impl {
                     );
                     indexed += summary.indexed;
                     deleted += summary.deleted;
-                    pending
-                        .retry_paths
-                        .retain(|old, _| !Path::new(old).starts_with(&path));
+                    pending.retry_paths.retain(|old, _| {
+                        !crate::unicode::path_starts_with_nfc(Path::new(old), Path::new(&path))
+                    });
                     false
                 }
                 Ok(summary) => {
@@ -1912,11 +1912,11 @@ mod macos_impl {
 
     fn is_ignored_event_path(path: &str, db_path: &Path, db_dir: Option<&Path>) -> bool {
         let event_path = Path::new(path);
-        if event_path == db_path {
+        if event_path == db_path || crate::unicode::paths_nfc_eq(path, &db_path.to_string_lossy()) {
             return true;
         }
         if let Some(db_dir) = db_dir {
-            if event_path == db_dir || event_path.starts_with(db_dir) {
+            if event_path == db_dir || crate::unicode::path_starts_with_nfc(event_path, db_dir) {
                 return true;
             }
         }
@@ -1924,17 +1924,42 @@ mod macos_impl {
     }
 
     fn fold_refresh_paths(mut paths: Vec<String>) -> Vec<String> {
-        paths.sort();
+        if paths.iter().all(|path| path.is_ascii()) {
+            paths.sort();
+            let mut ancestors = BTreeSet::<String>::new();
+            let mut folded = Vec::new();
+            for path in paths {
+                let covered = Path::new(&path).ancestors().any(|ancestor| {
+                    ancestor
+                        .to_str()
+                        .is_some_and(|value| ancestors.contains(value))
+                });
+                if !covered {
+                    ancestors.insert(path.clone());
+                    folded.push(path);
+                }
+            }
+            return folded;
+        }
+
+        let mut keyed = paths
+            .into_iter()
+            .map(|path| {
+                let nfc = crate::unicode::normalize_nfc(&path).into_owned();
+                (nfc, path)
+            })
+            .collect::<Vec<_>>();
+        keyed.sort();
         let mut ancestors = BTreeSet::<String>::new();
         let mut folded = Vec::new();
-        for path in paths {
-            let covered = Path::new(&path).ancestors().any(|ancestor| {
+        for (nfc, path) in keyed {
+            let covered = Path::new(&nfc).ancestors().any(|ancestor| {
                 ancestor
                     .to_str()
                     .is_some_and(|value| ancestors.contains(value))
             });
             if !covered {
-                ancestors.insert(path.clone());
+                ancestors.insert(nfc);
                 folded.push(path);
             }
         }
@@ -3999,6 +4024,45 @@ mod macos_impl {
                     "/tmp/project".to_string(),
                     "/tmp/projectile/readme.md".to_string(),
                 ]
+            );
+        }
+
+        #[test]
+        fn unicode_nfc_and_nfd_watch_paths_fold_target_and_ignore_consistently() {
+            let db_path = PathBuf::from("/Users/me/Cafe\u{0301}/index.sqlite");
+            let db_dir = db_path.parent();
+            assert!(is_ignored_event_path(
+                "/Users/me/Café/index.sqlite-wal",
+                &db_path,
+                db_dir
+            ));
+            assert!(is_ignored_event_path(
+                "/Users/me/Café/index.sqlite",
+                &db_path,
+                db_dir
+            ));
+
+            let roots = vec![PathBuf::from("/Users/me/한글")];
+            let sub = subtree_targets(
+                Path::new("/Users/me/\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}/sub.txt"),
+                &roots,
+            );
+            assert_eq!(
+                sub,
+                Some(vec![
+                    "/Users/me/\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}/sub.txt"
+                        .to_string()
+                ])
+            );
+            let parent_of_root = subtree_targets(Path::new("/Users/me"), &roots);
+            assert_eq!(parent_of_root, Some(vec!["/Users/me/한글".to_string()]));
+
+            assert_eq!(
+                fold_refresh_paths(vec![
+                    "/tmp/Cafe\u{0301}/child.txt".to_string(),
+                    "/tmp/Café".to_string(),
+                ]),
+                vec!["/tmp/Café".to_string()]
             );
         }
     }

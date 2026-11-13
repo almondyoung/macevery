@@ -361,7 +361,9 @@ fn parse_search_args(args: Vec<String>) -> Result<(SearchOptions, bool)> {
                 let Some(value) = iter.next() else {
                     return Err(MacEveryError::Cli("--ext requires a value".to_string()));
                 };
-                ext = Some(value.trim_start_matches('.').to_lowercase());
+                ext = Some(
+                    crate::unicode::fold_for_search(value.trim_start_matches('.')).into_owned(),
+                );
             }
             "--kind" => {
                 let Some(value) = iter.next() else {
@@ -379,7 +381,10 @@ fn parse_search_args(args: Vec<String>) -> Result<(SearchOptions, bool)> {
                     .map_err(|_| MacEveryError::Cli("--limit must be a number".to_string()))?;
             }
             _ if arg.starts_with("--ext=") => {
-                ext = Some(arg["--ext=".len()..].trim_start_matches('.').to_lowercase());
+                ext = Some(
+                    crate::unicode::fold_for_search(arg["--ext=".len()..].trim_start_matches('.'))
+                        .into_owned(),
+                );
             }
             _ if arg.starts_with("--kind=") => {
                 let value = &arg["--kind=".len()..];

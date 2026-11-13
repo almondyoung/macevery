@@ -12,6 +12,7 @@ pub mod search;
 mod serve_memory;
 pub mod server;
 pub mod sqlite;
+pub mod unicode;
 pub mod watch;
 
 pub use error::{MacEveryError, Result};

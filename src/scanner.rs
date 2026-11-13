@@ -129,6 +129,8 @@ fn refresh_path_with_budget(
                 } else {
                     cleanup_stale_if_complete(db, &[path.to_path_buf()], indexed_at, &mut summary)?;
                 }
+            } else if !should_cleanup_children && !fallback && !path_text.is_ascii() {
+                summary.deleted += db.delete_nfc_aliases_for_path(&path_text)?;
             }
         } else {
             // NotFound/NotADirectory proves this entire namespace is absent.
@@ -377,13 +379,17 @@ pub(crate) struct ExcludeMatcher {
     // Group suffixes by their first component. The callback and scanner can
     // reject a path without allocating a Vec for every filesystem event.
     patterns: std::collections::HashMap<String, Vec<Vec<String>>>,
+    has_non_ascii_patterns: bool,
 }
 
 impl ExcludeMatcher {
     pub(crate) fn new(excludes: &[String]) -> Self {
         let mut patterns = std::collections::HashMap::<String, Vec<Vec<String>>>::new();
+        let mut has_non_ascii_patterns = false;
         for pattern in excludes {
-            let mut parts = pattern.trim().split('/').filter(|part| !part.is_empty());
+            let normalized = crate::unicode::normalize_nfc(pattern.trim());
+            has_non_ascii_patterns |= !normalized.is_ascii();
+            let mut parts = normalized.split('/').filter(|part| !part.is_empty());
             if let Some(first) = parts.next() {
                 let suffix = parts.map(str::to_string).collect::<Vec<_>>();
                 let choices = patterns.entry(first.to_string()).or_default();
@@ -392,19 +398,34 @@ impl ExcludeMatcher {
                 }
             }
         }
-        Self { patterns }
+        Self {
+            patterns,
+            has_non_ascii_patterns,
+        }
     }
 
     pub(crate) fn is_excluded(&self, path: &Path) -> bool {
         let mut components = path.components().filter_map(component_text);
         while let Some(first) = components.next() {
-            if let Some(suffixes) = self.patterns.get(first.as_ref()) {
+            let first_key = if self.has_non_ascii_patterns && !first.is_ascii() {
+                crate::unicode::normalize_nfc(first.as_ref())
+            } else {
+                std::borrow::Cow::Borrowed(first.as_ref())
+            };
+            if let Some(suffixes) = self.patterns.get(first_key.as_ref()) {
                 for suffix in suffixes {
                     let mut tail = components.clone();
-                    if suffix
-                        .iter()
-                        .all(|expected| tail.next().is_some_and(|value| value.as_ref() == expected))
-                    {
+                    if suffix.iter().all(|expected| {
+                        tail.next().is_some_and(|value| {
+                            if value.as_ref() == expected {
+                                true
+                            } else if self.has_non_ascii_patterns && !value.is_ascii() {
+                                crate::unicode::normalize_nfc(value.as_ref()).as_ref() == expected
+                            } else {
+                                false
+                            }
+                        })
+                    }) {
                         return true;
                     }
                 }
@@ -1095,5 +1116,45 @@ mod tests {
             .map(|value| value.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn exclude_matcher_and_refresh_path_handle_nfc_and_nfd_paths() {
+        let excludes = vec!["Café/cache".to_string(), "か\u{3099}っこう".to_string()];
+        assert!(should_exclude(
+            Path::new("/Users/me/Cafe\u{0301}/cache/item.tmp"),
+            &excludes
+        ));
+        assert!(should_exclude(
+            Path::new("/Users/me/がっこう/note.txt"),
+            &excludes
+        ));
+        assert!(!should_exclude(
+            Path::new("/Users/me/Cafe\u{0301}/keep.txt"),
+            &excludes
+        ));
+
+        let temp = unique_temp_dir("macevery-scanner-unicode");
+        let root = temp.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let nfc_file = root.join("Café.txt");
+        fs::write(&nfc_file, "hello").unwrap();
+
+        let db = Database::open(temp.join("index.sqlite")).unwrap();
+        // Seed a stale NFD alias for the same canonical path.
+        let nfd_alias = crate::model::FileRecord::new(
+            root.join("Cafe\u{0301}.txt").to_string_lossy().into_owned(),
+            FileKind::File,
+            1,
+        );
+        db.upsert_file(&nfd_alias).unwrap();
+
+        // Refreshing the NFC path cleans up the NFD alias row even for single-file refreshes.
+        let _ = refresh_path(&db, &nfc_file, &[]).unwrap();
+        let records = db.all_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].basename, "Café.txt");
+        drop(db);
+        fs::remove_dir_all(temp).unwrap();
     }
 }

@@ -797,6 +797,14 @@ impl Database {
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_files_path_lower ON files(path_lower);",
         )?;
+        if self
+            .get_meta("schema_unicode_nfc_backfilled_v1")?
+            .as_deref()
+            != Some("1")
+        {
+            self.backfill_unicode_nfc()?;
+            self.set_meta("schema_unicode_nfc_backfilled_v1", "1")?;
+        }
         self.init_content_revision()?;
         self.init_file_changes()?;
         Ok(())
@@ -1194,17 +1202,73 @@ impl Database {
         let Some((path, lower, upper)) = path_prefix_bounds(path) else {
             return Ok(());
         };
-        let mut stmt = self.conn.prepare(DELETE_PATH_PREFIX_SQL)?;
-        stmt.bind_text(1, Some(&path))?;
-        stmt.bind_text(2, Some(&lower))?;
-        stmt.bind_text(3, Some(&upper))?;
-        expect_done(stmt.step()?)
+        if path.is_ascii() {
+            let mut stmt = self.conn.prepare(DELETE_PATH_PREFIX_SQL)?;
+            stmt.bind_text(1, Some(&path))?;
+            stmt.bind_text(2, Some(&lower))?;
+            stmt.bind_text(3, Some(&upper))?;
+            return expect_done(stmt.step()?);
+        }
+        let folded = crate::unicode::fold_for_search(&path);
+        let Some((f_root, f_lower, f_upper)) = path_prefix_bounds(&folded) else {
+            return Ok(());
+        };
+        let ids = self.collect_matching_ids(
+            "SELECT id, path FROM files
+             WHERE (path_lower = ?1 COLLATE BINARY
+                    OR (path_lower >= ?2 COLLATE BINARY AND path_lower < ?3 COLLATE BINARY))
+                OR (path = ?4 COLLATE BINARY
+                    OR (path >= ?5 COLLATE BINARY AND path < ?6 COLLATE BINARY));",
+            |stmt| {
+                stmt.bind_text(1, Some(&f_root))?;
+                stmt.bind_text(2, Some(&f_lower))?;
+                stmt.bind_text(3, Some(&f_upper))?;
+                stmt.bind_text(4, Some(&path))?;
+                stmt.bind_text(5, Some(&lower))?;
+                stmt.bind_text(6, Some(&upper))?;
+                Ok(())
+            },
+            |row_path| is_nfc_path_or_descendant(row_path, &path),
+        )?;
+        self.delete_ids(&ids)?;
+        Ok(())
     }
 
     pub fn delete_path_exact(&self, path: &str) -> Result<()> {
-        let mut stmt = self.conn.prepare("DELETE FROM files WHERE path = ?1;")?;
-        stmt.bind_text(1, Some(path))?;
-        expect_done(stmt.step()?)
+        if path.is_ascii() {
+            let mut stmt = self.conn.prepare("DELETE FROM files WHERE path = ?1;")?;
+            stmt.bind_text(1, Some(path))?;
+            return expect_done(stmt.step()?);
+        }
+        let folded = crate::unicode::fold_for_search(path);
+        let ids = self.collect_matching_ids(
+            "SELECT id, path FROM files WHERE path_lower = ?1 COLLATE BINARY OR path = ?2 COLLATE BINARY;",
+            |stmt| {
+                stmt.bind_text(1, Some(&folded))?;
+                stmt.bind_text(2, Some(path))?;
+                Ok(())
+            },
+            |row_path| crate::unicode::paths_nfc_eq(row_path, path),
+        )?;
+        self.delete_ids(&ids)?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_nfc_aliases_for_path(&self, path: &str) -> Result<u64> {
+        if path.is_ascii() {
+            return Ok(0);
+        }
+        let folded = crate::unicode::fold_for_search(path);
+        let ids = self.collect_matching_ids(
+            "SELECT id, path FROM files WHERE path_lower = ?1 COLLATE BINARY AND path != ?2 COLLATE BINARY;",
+            |stmt| {
+                stmt.bind_text(1, Some(&folded))?;
+                stmt.bind_text(2, Some(path))?;
+                Ok(())
+            },
+            |row_path| crate::unicode::paths_nfc_eq(row_path, path),
+        )?;
+        self.delete_ids(&ids)
     }
 
     pub fn kind_for_path(&self, path: &str) -> Result<Option<FileKind>> {
@@ -1213,27 +1277,74 @@ impl Database {
             .prepare("SELECT kind FROM files WHERE path = ?1 LIMIT 1;")?;
         stmt.bind_text(1, Some(path))?;
         match stmt.step()? {
-            Step::Row => Ok(stmt
-                .column_text(0)
-                .and_then(|value| FileKind::parse(&value))),
-            Step::Done => Ok(None),
+            Step::Row => {
+                return Ok(stmt
+                    .column_text(0)
+                    .and_then(|value| FileKind::parse(&value)));
+            }
+            Step::Done if path.is_ascii() => return Ok(None),
+            Step::Done => {}
         }
+        drop(stmt);
+        let folded = crate::unicode::fold_for_search(path);
+        let mut alias_stmt = self
+            .conn
+            .prepare("SELECT path, kind FROM files WHERE path_lower = ?1 COLLATE BINARY;")?;
+        alias_stmt.bind_text(1, Some(&folded))?;
+        while let Step::Row = alias_stmt.step()? {
+            if let Some(row_path) = alias_stmt.column_str(0) {
+                if crate::unicode::paths_nfc_eq(row_path, path) {
+                    return Ok(alias_stmt
+                        .column_text(1)
+                        .and_then(|value| FileKind::parse(&value)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn delete_stale_under_roots(&self, roots: &[PathBuf], indexed_at: i64) -> Result<u64> {
         let mut stmt = self.conn.prepare(DELETE_STALE_PREFIX_SQL)?;
         let mut deleted = 0;
         for root in roots {
-            let Some((root, lower, upper)) = path_prefix_bounds(&root.to_string_lossy()) else {
+            let root_text = root.to_string_lossy();
+            let Some((root, lower, upper)) = path_prefix_bounds(&root_text) else {
                 continue;
             };
-            stmt.reset()?;
-            stmt.bind_i64(1, Some(indexed_at))?;
-            stmt.bind_text(2, Some(&root))?;
-            stmt.bind_text(3, Some(&lower))?;
-            stmt.bind_text(4, Some(&upper))?;
-            expect_done(stmt.step()?)?;
-            deleted += self.conn.changes();
+            if root.is_ascii() {
+                stmt.reset()?;
+                stmt.bind_i64(1, Some(indexed_at))?;
+                stmt.bind_text(2, Some(&root))?;
+                stmt.bind_text(3, Some(&lower))?;
+                stmt.bind_text(4, Some(&upper))?;
+                expect_done(stmt.step()?)?;
+                deleted += self.conn.changes();
+                continue;
+            }
+            let folded = crate::unicode::fold_for_search(&root);
+            let Some((f_root, f_lower, f_upper)) = path_prefix_bounds(&folded) else {
+                continue;
+            };
+            let ids = self.collect_matching_ids(
+                "SELECT id, path FROM files
+                 WHERE indexed_at < ?1
+                   AND ((path_lower = ?2 COLLATE BINARY
+                         OR (path_lower >= ?3 COLLATE BINARY AND path_lower < ?4 COLLATE BINARY))
+                        OR (path = ?5 COLLATE BINARY
+                            OR (path >= ?6 COLLATE BINARY AND path < ?7 COLLATE BINARY)));",
+                |select| {
+                    select.bind_i64(1, Some(indexed_at))?;
+                    select.bind_text(2, Some(&f_root))?;
+                    select.bind_text(3, Some(&f_lower))?;
+                    select.bind_text(4, Some(&f_upper))?;
+                    select.bind_text(5, Some(&root))?;
+                    select.bind_text(6, Some(&lower))?;
+                    select.bind_text(7, Some(&upper))?;
+                    Ok(())
+                },
+                |row_path| is_nfc_path_or_descendant(row_path, &root),
+            )?;
+            deleted += self.delete_ids(&ids)?;
         }
         Ok(deleted)
     }
@@ -1251,9 +1362,42 @@ impl Database {
         let mut delete = self.conn.prepare("DELETE FROM files WHERE id = ?1;")?;
         let mut deleted = 0;
         for root in roots {
-            let Some((root, lower, upper)) = path_prefix_bounds(&root.to_string_lossy()) else {
+            let root_text = root.to_string_lossy();
+            let Some((root, lower, upper)) = path_prefix_bounds(&root_text) else {
                 continue;
             };
+            if !root.is_ascii() {
+                let folded = crate::unicode::fold_for_search(&root);
+                let Some((f_root, f_lower, f_upper)) = path_prefix_bounds(&folded) else {
+                    continue;
+                };
+                let stale = self.collect_matching_ids(
+                    "SELECT id, path FROM files
+                     WHERE (path_lower = ?1 COLLATE BINARY
+                            OR (path_lower >= ?2 COLLATE BINARY AND path_lower < ?3 COLLATE BINARY))
+                        OR (path = ?4 COLLATE BINARY
+                            OR (path >= ?5 COLLATE BINARY AND path < ?6 COLLATE BINARY));",
+                    |select| {
+                        select.bind_text(1, Some(&f_root))?;
+                        select.bind_text(2, Some(&f_lower))?;
+                        select.bind_text(3, Some(&f_upper))?;
+                        select.bind_text(4, Some(&root))?;
+                        select.bind_text(5, Some(&lower))?;
+                        select.bind_text(6, Some(&upper))?;
+                        Ok(())
+                    },
+                    |row_path| is_nfc_path_or_descendant(row_path, &root),
+                )?;
+                for id in stale {
+                    if !seen.contains(id) {
+                        delete.reset()?;
+                        delete.bind_i64(1, Some(id))?;
+                        expect_done(delete.step()?)?;
+                        deleted += self.conn.changes();
+                    }
+                }
+                continue;
+            }
             let mut cursor = root.clone();
             let mut first = true;
             loop {
@@ -1296,6 +1440,43 @@ impl Database {
         Ok(deleted)
     }
 
+    fn collect_matching_ids(
+        &self,
+        sql: &str,
+        bind: impl FnOnce(&mut Statement<'_>) -> Result<()>,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> Result<Vec<i64>> {
+        let mut select = self.conn.prepare(sql)?;
+        bind(&mut select)?;
+        let mut ids = Vec::new();
+        while let Step::Row = select.step()? {
+            let id = select
+                .column_i64(0)
+                .ok_or_else(|| MacEveryError::Sqlite("NULL ID during path cleanup".into()))?;
+            if let Some(row_path) = select.column_str(1) {
+                if matches(row_path) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    fn delete_ids(&self, ids: &[i64]) -> Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut delete = self.conn.prepare("DELETE FROM files WHERE id = ?1;")?;
+        let mut deleted = 0;
+        for id in ids {
+            delete.reset()?;
+            delete.bind_i64(1, Some(*id))?;
+            expect_done(delete.step()?)?;
+            deleted += self.conn.changes();
+        }
+        Ok(deleted)
+    }
+
     pub fn candidate_records(
         &self,
         options: &SearchOptions,
@@ -1333,7 +1514,9 @@ impl Database {
                 placeholders(options.ext_filters.len())
             ));
             for ext in &options.ext_filters {
-                bindings.push(Binding::Text(ext.trim_start_matches('.').to_lowercase()));
+                bindings.push(Binding::Text(
+                    crate::unicode::fold_for_search(ext.trim_start_matches('.')).into_owned(),
+                ));
             }
         }
         if !options.excluded_ext_filters.is_empty() {
@@ -1342,7 +1525,9 @@ impl Database {
                 placeholders(options.excluded_ext_filters.len())
             ));
             for ext in &options.excluded_ext_filters {
-                bindings.push(Binding::Text(ext.trim_start_matches('.').to_lowercase()));
+                bindings.push(Binding::Text(
+                    crate::unicode::fold_for_search(ext.trim_start_matches('.')).into_owned(),
+                ));
             }
         }
         if !options.kind_filters.is_empty() {
@@ -1383,7 +1568,7 @@ impl Database {
         }
         if include_text_terms {
             for token in &tokens {
-                let token_lower = token.to_lowercase();
+                let token_lower = crate::unicode::fold_for_search(token);
                 let is_glob = token.contains('*') || token.contains('?');
                 if options.path_only {
                     clauses.push("path_lower LIKE ? ESCAPE '\\'".to_string());
@@ -1713,7 +1898,7 @@ impl Database {
         while let Step::Row = read_stmt.step()? {
             let id = read_stmt.column_i64(0).unwrap_or(0);
             if let Some(path) = read_stmt.column_text(1) {
-                let lowered = path.to_lowercase();
+                let lowered = crate::unicode::fold_for_search(&path).into_owned();
                 updates.push((id, lowered));
             }
         }
@@ -1744,6 +1929,105 @@ impl Database {
             }
         }
     }
+
+    fn backfill_unicode_nfc(&self) -> Result<()> {
+        struct UnicodeNfcUpdate {
+            id: i64,
+            path_lower: Option<String>,
+            basename_lower: Option<String>,
+            ext_lower: Option<String>,
+        }
+
+        let mut read_stmt = self.conn.prepare(
+            "SELECT id, path, basename, path_lower, basename_lower, ext_lower FROM files;",
+        )?;
+        let mut updates: Vec<UnicodeNfcUpdate> = Vec::new();
+        while let Step::Row = read_stmt.step()? {
+            let id = read_stmt.column_i64(0).unwrap_or(0);
+            let Some(path) = read_stmt.column_str(1) else {
+                continue;
+            };
+            let basename = read_stmt.column_str(2);
+            let path_lower_cur = read_stmt.column_str(3);
+            let basename_lower_cur = read_stmt.column_str(4);
+            let ext_lower_cur = read_stmt.column_str(5);
+            if path.is_ascii()
+                && basename.is_none_or(str::is_ascii)
+                && ext_lower_cur.is_none_or(str::is_ascii)
+                && path_lower_cur.is_some_and(|value| !value.is_empty())
+            {
+                continue;
+            }
+            let desired_path_lower = crate::unicode::fold_for_search(path);
+            let desired_basename_lower =
+                basename.map(|value| crate::unicode::fold_for_search(value).into_owned());
+            let desired_ext_lower =
+                ext_lower_cur.map(|value| crate::unicode::fold_for_search(value).into_owned());
+            let path_changed = path_lower_cur != Some(desired_path_lower.as_ref());
+            let basename_changed = desired_basename_lower
+                .as_deref()
+                .is_some_and(|desired| basename_lower_cur != Some(desired));
+            let ext_changed = desired_ext_lower
+                .as_deref()
+                .is_some_and(|desired| ext_lower_cur != Some(desired));
+            if path_changed || basename_changed || ext_changed {
+                updates.push(UnicodeNfcUpdate {
+                    id,
+                    path_lower: path_changed.then(|| desired_path_lower.into_owned()),
+                    basename_lower: if basename_changed {
+                        desired_basename_lower
+                    } else {
+                        None
+                    },
+                    ext_lower: if ext_changed { desired_ext_lower } else { None },
+                });
+            }
+        }
+        drop(read_stmt);
+
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        self.conn.execute_batch("BEGIN;")?;
+        let result = (|| {
+            let mut stmt = self.conn.prepare(
+                "UPDATE files
+                 SET path_lower = COALESCE(?1, path_lower),
+                     basename_lower = COALESCE(?2, basename_lower),
+                     ext_lower = COALESCE(?3, ext_lower)
+                 WHERE id = ?4;",
+            )?;
+            for update in &updates {
+                stmt.reset()?;
+                stmt.bind_text(1, update.path_lower.as_deref())?;
+                stmt.bind_text(2, update.basename_lower.as_deref())?;
+                stmt.bind_text(3, update.ext_lower.as_deref())?;
+                stmt.bind_i64(4, Some(update.id))?;
+                expect_done(stmt.step()?)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.conn.execute_batch("COMMIT;"),
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+}
+
+fn is_nfc_path_or_descendant(candidate: &str, prefix_root: &str) -> bool {
+    let prefix = crate::unicode::normalize_nfc(prefix_root);
+    let cand = crate::unicode::normalize_nfc(candidate);
+    if prefix == "/" {
+        return cand.starts_with('/');
+    }
+    cand.as_ref() == prefix.as_ref()
+        || cand
+            .strip_prefix(prefix.as_ref())
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 // The slash terminating a descendant prefix is ASCII 0x2f, so replacing it
@@ -1783,10 +2067,7 @@ fn row_text_payload_bytes(stmt: &crate::sqlite::Statement<'_>) -> usize {
         None => stmt.column_byte_len(column).saturating_mul(3),
     };
     let fallback_lower = || match stmt.column_str(1) {
-        Some(path) => path
-            .chars()
-            .flat_map(char::to_lowercase)
-            .fold(0usize, |sum, value| sum.saturating_add(value.len_utf8())),
+        Some(path) => crate::unicode::fold_for_search(path).len(),
         None => stmt.column_byte_len(1).saturating_mul(3),
     };
     let lower_bytes = match stmt.column_str(2).filter(|value| !value.is_empty()) {
@@ -1848,7 +2129,7 @@ fn row_to_record(stmt: &crate::sqlite::Statement<'_>) -> Result<FileRecord> {
     let path_lower = stmt
         .column_text(2)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| path.to_lowercase());
+        .unwrap_or_else(|| crate::unicode::fold_for_search(&path).into_owned());
     Ok(FileRecord {
         id: stmt.column_i64(0).unwrap_or(0),
         path_lower,
@@ -1906,19 +2187,20 @@ fn placeholders(count: usize) -> String {
 }
 
 fn path_filter_like(filter: &PathFilter) -> String {
+    let value = crate::unicode::fold_for_search(&filter.value);
     match filter.mode {
         PathFilterMode::Contains => {
-            if filter.value.contains('*') || filter.value.contains('?') {
-                glob_to_like(&filter.value)
+            if value.contains('*') || value.contains('?') {
+                glob_to_like(&value)
             } else {
-                format!("%{}%", escape_like(&filter.value))
+                format!("%{}%", escape_like(&value))
             }
         }
         PathFilterMode::Component => {
-            if filter.value.contains('*') || filter.value.contains('?') {
-                glob_to_like(&format!("*/{}/*", filter.value))
+            if value.contains('*') || value.contains('?') {
+                glob_to_like(&format!("*/{}/*", value))
             } else {
-                format!("%/{}%", escape_like(&filter.value))
+                format!("%/{}%", escape_like(&value))
             }
         }
     }
@@ -4414,5 +4696,172 @@ mod file_change_tests {
         })
         .unwrap();
         assert_eq!(ids, [-5, 0, 10]);
+    }
+}
+
+#[cfg(test)]
+mod unicode_nfc_tests {
+    use super::*;
+    use crate::model::{FileKind, FileRecord};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDb {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "macevery-unicode-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("index.sqlite");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn opens_legacy_nfd_rows_and_backfills_folded_keys_once() {
+        let temp = TempDb::new("legacy-backfill");
+        {
+            let db = Database::open(temp.path.clone()).unwrap();
+            let mut insert = db
+                .conn
+                .prepare(
+                    "INSERT INTO files (
+                        path, path_lower, basename, basename_lower, ext_lower, kind, indexed_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 'file', 100);",
+                )
+                .unwrap();
+            insert
+                .bind_text(1, Some("/Users/Me/Cafe\u{0301}.P\u{0301}DF"))
+                .unwrap();
+            insert
+                .bind_text(2, Some("/users/me/cafe\u{0301}.p\u{0301}df"))
+                .unwrap();
+            insert
+                .bind_text(3, Some("Cafe\u{0301}.P\u{0301}DF"))
+                .unwrap();
+            insert
+                .bind_text(4, Some("cafe\u{0301}.p\u{0301}df"))
+                .unwrap();
+            insert.bind_text(5, Some("p\u{0301}df")).unwrap();
+            expect_done(insert.step().unwrap()).unwrap();
+            drop(insert);
+            db.conn
+                .execute_batch("DELETE FROM meta WHERE key = 'schema_unicode_nfc_backfilled_v1';")
+                .unwrap();
+        }
+
+        let reopened = Database::open(temp.path.clone()).unwrap();
+        assert_eq!(
+            reopened
+                .get_meta("schema_unicode_nfc_backfilled_v1")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        let records = reopened.all_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].path, "/Users/Me/Cafe\u{0301}.P\u{0301}DF");
+        assert_eq!(records[0].basename, "Cafe\u{0301}.P\u{0301}DF");
+        assert_eq!(records[0].path_lower, "/users/me/café.ṕdf");
+        assert_eq!(records[0].basename_lower, "café.ṕdf");
+        assert_eq!(records[0].ext_lower.as_deref(), Some("ṕdf"));
+
+        let stamp_before = reopened.content_stamp().unwrap();
+        drop(reopened);
+        let third = Database::open(temp.path.clone()).unwrap();
+        assert_eq!(third.content_stamp().unwrap(), stamp_before);
+    }
+
+    #[test]
+    fn prefix_exact_kind_and_stale_operations_match_nfc_nfd_aliases_and_preserve_case() {
+        let temp = TempDb::new("prefix-aliases");
+        let db = Database::open(temp.path.clone()).unwrap();
+
+        let nfd_upper =
+            FileRecord::new("/Root/Cafe\u{0301}/sub.txt".to_string(), FileKind::File, 10);
+        let nfd_lower = FileRecord::new(
+            "/Root/cafe\u{0301}/keep.txt".to_string(),
+            FileKind::File,
+            10,
+        );
+        let nfd_dir = FileRecord::new("/Root/Cafe\u{0301}".to_string(), FileKind::Directory, 10);
+        let lookalike = FileRecord::new("/Root/Cafébar/other.txt".to_string(), FileKind::File, 10);
+        for rec in [&nfd_dir, &nfd_upper, &nfd_lower, &lookalike] {
+            db.upsert_file(rec).unwrap();
+        }
+
+        // NFC lookup against NFD directory row
+        assert_eq!(
+            db.kind_for_path("/Root/Café").unwrap(),
+            Some(FileKind::Directory)
+        );
+        // Case-mismatched NFC lookup does not collide
+        assert_eq!(db.kind_for_path("/Root/café").unwrap(), None);
+
+        // Delete NFC prefix deletes NFD `/Root/Cafe\u{0301}` and `/Root/Cafe\u{0301}/sub.txt`,
+        // but preserves `/Root/cafe\u{0301}/keep.txt` (case sibling) and `/Root/Cafébar/other.txt`.
+        db.delete_path_prefix("/Root/Café").unwrap();
+        let remaining = db
+            .all_records()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            remaining,
+            vec![
+                "/Root/cafe\u{0301}/keep.txt".to_string(),
+                "/Root/Cafébar/other.txt".to_string(),
+            ]
+        );
+
+        // Exact delete via NFC removes remaining NFD file
+        db.delete_path_exact("/Root/café/keep.txt").unwrap();
+        assert_eq!(
+            db.all_records()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.path)
+                .collect::<Vec<_>>(),
+            vec!["/Root/Cafébar/other.txt".to_string()]
+        );
+
+        // Stale cleanup under NFC root deletes older NFD child row
+        let old_hangul = FileRecord::new(
+            "/Root/\u{1112}\u{1161}\u{11ab}/old.txt".to_string(),
+            FileKind::File,
+            5,
+        );
+        let fresh_hangul = FileRecord::new(
+            "/Root/\u{1112}\u{1161}\u{11ab}/fresh.txt".to_string(),
+            FileKind::File,
+            50,
+        );
+        db.upsert_file(&old_hangul).unwrap();
+        db.upsert_file(&fresh_hangul).unwrap();
+        let deleted = db
+            .delete_stale_under_roots(&[PathBuf::from("/Root/한")], 20)
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(db.kind_for_path("/Root/한/old.txt").unwrap(), None);
+        assert_eq!(
+            db.kind_for_path("/Root/한/fresh.txt").unwrap(),
+            Some(FileKind::File)
+        );
     }
 }

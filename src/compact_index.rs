@@ -607,12 +607,12 @@ struct RowText<'a> {
 
 impl<'a> RowText<'a> {
     fn new(record: &DbRecordRef<'a>) -> Result<Self> {
-        // Match all_records for NULL/empty and context-sensitive Unicode lowercase.
+        // Match all_records for NULL/empty and context-sensitive Unicode lowercase + NFC.
         let lowered = record
             .path_lower
             .filter(|value| !value.is_empty())
             .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(record.path.to_lowercase()));
+            .unwrap_or_else(|| crate::unicode::fold_for_search(record.path));
         let fields = [
             lowered.as_ref(),
             record.path,
@@ -788,13 +788,7 @@ impl CompactIndex {
                 .path_lower
                 .filter(|value| !value.is_empty())
                 .map_or_else(
-                    || {
-                        record
-                            .path
-                            .chars()
-                            .flat_map(char::to_lowercase)
-                            .fold(0usize, |sum, value| sum.saturating_add(value.len_utf8()))
-                    },
+                    || crate::unicode::fold_for_search(record.path).len(),
                     str::len,
                 );
             let row_bytes = [

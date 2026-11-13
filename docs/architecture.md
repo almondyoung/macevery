@@ -18,6 +18,9 @@ MacEvery.app
 - The GUI is a presentation layer and process supervisor, not the search engine.
 - SQLite is used for correctness and durability first; in-memory posting lists
   can be layered on top later without changing the user-facing commands.
+- Raw `path` and `basename` values preserve exact filesystem bytes for OS open/reveal,
+  while `path_lower`, `basename_lower`, `ext_lower`, query/filter tokens, exclude
+  rules, and FSEvents path comparisons normalize canonical NFC/NFD spellings.
 
 ## Search Flow
 

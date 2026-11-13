@@ -1037,7 +1037,7 @@ fn parse_search_options(query: &str) -> Result<SearchOptions> {
         .unwrap_or(80);
     let ext = params
         .get("ext")
-        .map(|value| value.trim_start_matches('.').to_lowercase())
+        .map(|value| crate::unicode::fold_for_search(value.trim_start_matches('.')).into_owned())
         .filter(|value| !value.is_empty());
     let kind = params.get("kind").and_then(|value| FileKind::parse(value));
     let path_only = params

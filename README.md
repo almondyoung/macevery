@@ -255,7 +255,10 @@ Keyboard and actions:
   paths and FSEvents consistently.
 - FSEvents checkpointing is best-effort. Dropped event flags trigger root
   rescans, but offline volume semantics are not yet modeled.
-- Unicode normalization is not fully normalized across NFC/NFD spellings yet.
+- Canonical Unicode equivalence (NFC/NFD) is normalized for indexing, search,
+  inline filters, excludes, and watch updates; compatibility decompositions
+  (such as NFKC fullwidth/ligature folding) remain distinct, and `?` glob
+  wildcards match per UTF-8 byte rather than code point.
 
 ## Troubleshooting
 

@@ -234,7 +234,7 @@ impl OwnedTopHits {
             .path_lower
             .filter(|path| !path.is_empty())
             .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(record.path.to_lowercase()));
+            .unwrap_or_else(|| crate::unicode::fold_for_search(record.path));
         let Some(score) = query.rank_lowered(
             &lowered,
             record.basename_lower,
@@ -769,10 +769,12 @@ struct PreparedPathFilter {
 
 impl PreparedPathFilter {
     fn new(filter: &PathFilter) -> Self {
+        let value = crate::unicode::fold_for_search(&filter.value).into_owned();
+        let glob = has_glob_syntax(&value).then(|| PreparedGlob::new(value.clone()));
         Self {
             mode: filter.mode.clone(),
-            finder: Finder::new(filter.value.clone()),
-            glob: has_glob_syntax(&filter.value).then(|| PreparedGlob::new(filter.value.clone())),
+            finder: Finder::new(value),
+            glob,
         }
     }
     fn matches(&self, path: &str) -> bool {
@@ -806,7 +808,7 @@ impl<'a> PreparedQuery<'a> {
             .terms()
             .into_iter()
             .map(|term| {
-                let value = term.to_lowercase();
+                let value = crate::unicode::fold_for_search(&term).into_owned();
                 PreparedTerm {
                     glob: has_glob_syntax(&term).then(|| PreparedGlob::new(value.clone())),
                     finder: Finder::new(value),
@@ -2152,22 +2154,23 @@ pub(crate) mod test_reference {
     }
 
     fn path_filter_matches(path: &str, filter: &PathFilter) -> bool {
+        let value = crate::unicode::fold_for_search(&filter.value);
         match filter.mode {
             PathFilterMode::Contains => {
-                if has_glob_syntax(&filter.value) {
-                    glob_match(path.as_bytes(), filter.value.as_bytes())
+                if has_glob_syntax(value.as_ref()) {
+                    glob_match(path.as_bytes(), value.as_bytes())
                 } else {
-                    path.contains(&filter.value)
+                    path.contains(value.as_ref())
                 }
             }
             PathFilterMode::Component => {
                 path.split('/')
-                    .filter(|value| !value.is_empty())
+                    .filter(|part| !part.is_empty())
                     .any(|component| {
-                        if has_glob_syntax(&filter.value) {
-                            glob_match(component.as_bytes(), filter.value.as_bytes())
+                        if has_glob_syntax(value.as_ref()) {
+                            glob_match(component.as_bytes(), value.as_bytes())
                         } else {
-                            component == filter.value
+                            component == value.as_ref()
                         }
                     })
             }
@@ -2353,7 +2356,7 @@ pub(crate) mod test_reference {
         if case_sensitive {
             Cow::Borrowed(value)
         } else {
-            Cow::Owned(value.to_lowercase())
+            crate::unicode::fold_for_search(value)
         }
     }
 
