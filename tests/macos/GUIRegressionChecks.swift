@@ -187,6 +187,7 @@ private final class ReadinessProtocol: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {
         stateLock.lock()
+        guard !stopped else { stateLock.unlock(); return }
         stopped = true
         work?.cancel()
         stateLock.unlock()
@@ -447,18 +448,30 @@ with open(os.path.join(root, 'events.log'), 'a') as stream:
 
         let (hanging, hangingDirectory) = try make("fixed-startup-deadline", records: true, roots: true, timeout: 0.2)
         try update(hangingDirectory, ["service_hang": true])
+        var deadlines: [TimeInterval] = []
+        hanging.statusPollDeadlineObserverForTesting = { deadlines.append($0) }
         hanging.bootstrapIfNeeded()
         try release(hangingDirectory, "bootstrap")
         try pump(until: { ReadinessProtocol.count(hangingDirectory) == 1 })
-        for step in 0..<12 {
+        // Restart as soon as the first request exists. Run-loop scheduling can
+        // otherwise consume the entire 200 ms budget before the restart.
+        for _ in 0..<4 { hanging.startSearchServiceIfNeeded() }
+        hanging.restartSearchService()
+        try check(deadlines.count == 2 && deadlines[0] == deadlines[1],
+                  "Restart must reuse the original startup deadline, got \(deadlines)")
+        try pump(until: { ReadinessProtocol.count(hangingDirectory) >= 2 })
+        for _ in 0..<12 {
             hanging.startSearchServiceIfNeeded()
-            if step == 4 { hanging.restartSearchService() }
             pump(for: 0.025)
         }
+        // URLProtocol reports cancellation asynchronously on the session queue.
+        try pump(until: { ReadinessProtocol.cancelled(hangingDirectory) >= 2 && events(hangingDirectory).contains("status") })
         try check(events(hangingDirectory).filter { $0 == "status" }.count == 1,
                   "Continuous starts/restart extended the fixed startup deadline")
-        try check(ReadinessProtocol.count(hangingDirectory) == 2 && ReadinessProtocol.cancelled(hangingDirectory) == 2,
-                  "Continuous starts duplicated readiness polls or deadline failed to cancel a hung request")
+        let started = ReadinessProtocol.count(hangingDirectory)
+        let cancelled = ReadinessProtocol.cancelled(hangingDirectory)
+        try check(deadlines.count == 2 && started == 2 && cancelled == 2,
+                  "Expected two polls and two cancellations, got \(deadlines.count) schedules, \(started) starts, \(cancelled) cancellations")
         try check(hanging.status == nil && hanging.hasIndexedRecords && !hanging.isIndexing,
                   "Deadline fallback fabricated counts or rebuilt a usable index")
         try release(hangingDirectory, "status")

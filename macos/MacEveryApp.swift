@@ -913,6 +913,7 @@ final class SearchViewModel: ObservableObject {
     var searchResponseGateForTesting: (() -> Void)?
     var searchDecodeObserverForTesting: (() -> Void)?
     var searchDecodeSkippedObserverForTesting: (() -> Void)?
+    var statusPollDeadlineObserverForTesting: ((TimeInterval) -> Void)?
     var hasPendingSearchRetryForTesting: Bool { pendingServiceSearchRetry != nil }
 #endif
     private let authToken: String = {
@@ -1411,6 +1412,9 @@ final class SearchViewModel: ObservableObject {
         let process = searchServiceProcess
         // Repeated searches and mode restarts share the startup's fixed budget.
         let deadline = startupCountsDeadline ?? ProcessInfo.processInfo.systemUptime + startupCountsTimeout
+#if MACEVERY_TESTING
+        statusPollDeadlineObserverForTesting?(deadline)
+#endif
         let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
         let timeout = DispatchWorkItem { [weak self, weak process] in
             guard let self, self.isCurrentStatusPoll(pollGeneration, metadataGeneration, process) else { return }
