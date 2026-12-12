@@ -129,7 +129,27 @@ impl Connection {
         Self::open_with_flags(path, false, false)
     }
 
+    // Take the exclusive lock before SQLite first accesses the WAL. Switching
+    // after opening in normal WAL mode could leave idle readers undetected.
+    pub(crate) fn check_exclusive_access(path: &Path) -> Result<()> {
+        let conn = Self::open_handle(path, false, false)?;
+        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;")
+    }
+
     fn open_with_flags(path: &Path, read_only: bool, create: bool) -> Result<Self> {
+        let conn = Self::open_handle(path, read_only, create)?;
+        let code = unsafe { sqlite3_busy_timeout(conn.raw, 5000) };
+        if code != SQLITE_OK {
+            return Err(MacEveryError::Sqlite(unsafe { errmsg(conn.raw) }));
+        }
+        if !read_only {
+            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        }
+        conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;")?;
+        Ok(conn)
+    }
+
+    fn open_handle(path: &Path, read_only: bool, create: bool) -> Result<Self> {
         if create {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -160,19 +180,10 @@ impl Connection {
             return Err(MacEveryError::Sqlite(message));
         }
 
-        let conn = Self {
+        Ok(Self {
             raw,
             path_literal_filter_registered: Cell::new(false),
-        };
-        let code = unsafe { sqlite3_busy_timeout(conn.raw, 5000) };
-        if code != SQLITE_OK {
-            return Err(MacEveryError::Sqlite(unsafe { errmsg(conn.raw) }));
-        }
-        if !read_only {
-            conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        }
-        conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;")?;
-        Ok(conn)
+        })
     }
 
     pub fn execute_batch(&self, sql: &str) -> Result<()> {

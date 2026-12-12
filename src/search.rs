@@ -987,12 +987,14 @@ fn glob_match(haystack: &[u8], pattern: &[u8]) -> bool {
     let mut match_after_star = 0usize;
 
     while h < haystack.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == haystack[h]) {
-            h += 1;
-            p += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
+        // Even a literal '*' in the filename must leave the wildcard free
+        // to consume zero or more bytes.
+        if p < pattern.len() && pattern[p] == b'*' {
             star = Some(p);
             match_after_star = h;
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == haystack[h]) {
+            h += 1;
             p += 1;
         } else if let Some(star_index) = star {
             p = star_index + 1;
@@ -1508,6 +1510,22 @@ mod tests {
     }
 
     #[test]
+    fn component_glob_backtracks_over_literal_star() {
+        let files = [record("/tmp/*aab"), record("/tmp/*aac")];
+        for (query, expected) in [("part:*?b", 0), ("!part:*?b", 1)] {
+            let hits = search_records(
+                &files,
+                &SearchOptions {
+                    query: query.into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].record, files[expected]);
+        }
+    }
+
+    #[test]
     fn plain_query_does_not_fuzzy_match() {
         let options = SearchOptions {
             query: "leetcode".to_string(),
@@ -1942,7 +1960,7 @@ mod tests {
             }
             words
         }
-        let haystacks = words(&["a", "b", "Σ", "📷"], 3);
+        let haystacks = words(&["a", "b", "*", "?", "Σ", "📷"], 3);
         let patterns = words(&["a", "b", "*", "?", "Σ"], 4);
         for pattern in patterns.into_iter().filter(|value| has_glob_syntax(value)) {
             let prepared = PreparedGlob::new(pattern.clone());
@@ -2228,33 +2246,24 @@ pub(crate) mod test_reference {
         haystack.find(literal)
     }
 
+    // Independent byte-level DP. The production backtracker must also work
+    // when a literal byte in the filename is itself a wildcard character.
     fn glob_match(haystack: &[u8], pattern: &[u8]) -> bool {
-        let (mut h, mut p) = (0usize, 0usize);
-        let mut star = None;
-        let mut match_after_star = 0usize;
-
-        while h < haystack.len() {
-            if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == haystack[h]) {
-                h += 1;
-                p += 1;
-            } else if p < pattern.len() && pattern[p] == b'*' {
-                star = Some(p);
-                match_after_star = h;
-                p += 1;
-            } else if let Some(star_index) = star {
-                p = star_index + 1;
-                match_after_star += 1;
-                h = match_after_star;
+        let mut matched = vec![false; haystack.len() + 1];
+        matched[0] = true;
+        for &token in pattern {
+            if token == b'*' {
+                for i in 1..matched.len() {
+                    matched[i] |= matched[i - 1];
+                }
             } else {
-                return false;
+                for i in (1..matched.len()).rev() {
+                    matched[i] = matched[i - 1] && (token == b'?' || token == haystack[i - 1]);
+                }
+                matched[0] = false;
             }
         }
-
-        while p < pattern.len() && pattern[p] == b'*' {
-            p += 1;
-        }
-
-        p == pattern.len()
+        matched[haystack.len()]
     }
 
     pub(crate) fn search_records(

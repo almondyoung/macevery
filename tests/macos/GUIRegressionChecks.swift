@@ -8,12 +8,12 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String) thro
     if !condition() { throw CheckFailure(description: message) }
 }
 
-private func pump(until condition: () -> Bool, timeout: TimeInterval = 3) throws {
+private func pump(until condition: () -> Bool, timeout: TimeInterval = 3, line: Int = #line) throws {
     let deadline = Date().addingTimeInterval(timeout)
     while !condition() && Date() < deadline {
         _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
     }
-    try check(condition(), "Timed out waiting for test condition")
+    try check(condition(), "Timed out waiting for test condition at line \(line)")
 }
 
 private func pump(for interval: TimeInterval) {
@@ -83,7 +83,9 @@ private final class SearchProtocol: URLProtocol, @unchecked Sendable {
         default: status = query.hasPrefix("cli-") ? 500 : 200
         }
         let delay = (query == "delayed" || query == "old-failure") ? 0.3 : 0.01
-        let body = "[{\"path\":\"/fixture/\(query)\",\"basename\":\"\(query)\",\"kind\":\"file\",\"score\":1}]"
+        let body = query == "aliases"
+            ? #"[{"path":"/fixture/Café","basename":"a","kind":"file","score":1,"size":1},{"path":"/fixture/Cafe\u0301","basename":"b","kind":"file","score":2,"size":2}]"#
+            : "[{\"path\":\"/fixture/\(query)\",\"basename\":\"\(query)\",\"kind\":\"file\",\"score\":1}]"
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
@@ -228,6 +230,9 @@ elif mode == 'search':
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if query.startswith('cli-slow'):
         time.sleep(0.8)
+    if query == 'cli-failed':
+        sys.stderr.write('fixture search failed\n')
+        sys.exit(7)
     print(json.dumps([dict(path='/fixture/' + query, basename=query, kind='file', score=1)]))
 """#
         try fixture.write(to: executable, atomically: true, encoding: .utf8)
@@ -259,18 +264,26 @@ elif mode == 'search':
         // pending until child-start requests and bootstrap-only UI guards are checked.
         let fixture = #"""
 #!/usr/bin/python3
-import json, os, sys, time
+import json, os, signal, sys, time
 root = os.path.dirname(__file__)
 mode = sys.argv[1]
 with open(os.path.join(root, 'events.log'), 'a') as stream:
     stream.write(mode + '\n')
 with open(os.path.join(root, 'config.json')) as stream:
     config = json.load(stream)
+gate = 'old-status' if mode == 'status' and config.get('hold_status') else mode
+if config.get('hold_shutdown') and mode in ('serve', 'watch'):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    gate = 'retired-' + mode
 with open(os.path.join(root, 'events.log'), 'a') as stream:
     stream.write(mode + '-snapshot\n')
-gate = 'old-status' if mode == 'status' and config.get('hold_status') else mode
 while not os.path.exists(os.path.join(root, 'release-' + gate)):
+    if not os.path.isdir(root):
+        sys.exit(9)
     time.sleep(0.01)
+if mode in ('bootstrap', 'status'):
+    assert sys.argv[2:] == ['--json', '--with-defaults']
+    policy = dict(default_excludes=['.git', 'build'], protected_excludes=['.codex', '/fixture/private'])
 if mode == 'bootstrap':
     if config.get('error') == 'bootstrap':
         sys.stderr.write('bootstrap fixture failed\n')
@@ -279,7 +292,8 @@ if mode == 'bootstrap':
         print('{"db_path":"/fixture/index.sqlite"}')
         sys.exit(0)
     print(json.dumps(dict(db_path='/fixture/index.sqlite', has_records=config['records'],
-                         roots=config['roots'], excludes=['.git'], last_indexed_at=None)))
+                         roots=config['roots'], excludes=config.get('excludes', ['.git']),
+                         last_indexed_at=None, **policy)))
 elif mode == 'status':
     if config.get('error') == 'status':
         sys.stderr.write('status fixture failed\n')
@@ -287,8 +301,15 @@ elif mode == 'status':
     counts = dict(files=7, dirs=2, apps=1, symlinks=3, others=4) if config['records'] else dict.fromkeys(['files','dirs','apps','symlinks','others'], 0)
     counts['files'] += config.get('extra_files', 0)
     print(json.dumps(dict(db_path='/fixture/index.sqlite', roots=config['roots'],
-                         excludes=['.git'], last_indexed_at=None, **counts)))
+                         excludes=config.get('excludes', ['.git']), last_indexed_at=None, **counts, **policy)))
 elif mode == 'index':
+    with open(os.path.join(root, 'index-args.json'), 'w') as stream:
+        json.dump(sys.argv[2:], stream)
+    if config.get('error') == 'index':
+        sys.stderr.write('fixture write failed\n')
+        sys.exit(7)
+    if config.get('error') == 'partial':
+        sys.stderr.write('warning: denied fixture directory\n')
     config.update(records=True, roots=['/fixture/initial-root'])
     with open(os.path.join(root, 'config.json'), 'w') as stream:
         json.dump(config, stream)
@@ -318,7 +339,7 @@ with open(os.path.join(root, 'events.log'), 'a') as stream:
             sessions.append(session)
             return (SearchViewModel(cli: MacEveryCLI(executableURL: executable), searchSession: session,
                                     managesChildProcesses: managesChildren, startupCountsTimeout: timeout,
-                                    serviceStatusRetryDelay: 0.02), directory)
+                                    serviceStatusRetryDelay: 0.02, childStopTimeout: 0.25), directory)
         }
         func events(_ directory: URL) -> [String] {
             ((try? String(contentsOf: directory.appendingPathComponent("events.log"), encoding: .utf8)) ?? "")
@@ -337,10 +358,7 @@ with open(os.path.join(root, 'events.log'), 'a') as stream:
         for (records, roots) in [(true, true), (true, false), (false, true)] {
             let (model, directory) = try make("availability-\(records)-\(roots)", records: records, roots: roots)
             if records && !roots {
-                let oldMode = UserDefaults.standard.object(forKey: "searchPerformanceMode")
                 model.searchPerformance = .lowMemory
-                if let oldMode { UserDefaults.standard.set(oldMode, forKey: "searchPerformanceMode") }
-                else { UserDefaults.standard.removeObject(forKey: "searchPerformanceMode") }
                 try update(directory, ["service_backend": "sqlite"])
             }
             var starts: [String] = []
@@ -501,6 +519,113 @@ with open(os.path.join(root, 'events.log'), 'a') as stream:
                   "Initial bootstrap/index were not single-flight")
         print("PASS: four bootstrap availability/root cases, delayed counts, child guards, and one initial rebuild")
 
+        for error in ["index", "partial"] {
+            // The failure fixture owns two private scripts blocked at their gates.
+            // Neither script opens a socket or talks to FSEvents.
+            let ownChildren = error == "index"
+            let (model, directory) = try make("rebuild-\(error)", records: true, roots: true,
+                                              error: error, managesChildren: ownChildren)
+            defer { model.stopWatcher(); model.stopSearchService() }
+            let saved = ownChildren ? [".codex"] : []
+            try update(directory, ["excludes": saved, "service_ready": true])
+            model.bootstrapIfNeeded()
+            try release(directory, "bootstrap")
+            try pump(until: { model.startupBootstrap != nil })
+            try check(model.settings.excludes.isEmpty && model.protectedExcludes == [".codex", "/fixture/private"],
+                      "Bootstrap discarded empty rule set or included a locked rule as editable")
+            model.addExclude(".codex")
+            try check(model.settings.excludes.isEmpty, "Locked rule was added as an editable duplicate")
+            model.addExclude("cache")
+            try check(model.settings.excludes == ["cache"], "Custom rule was not added")
+            model.removeExclude("cache")
+            try check(model.settings.excludes.isEmpty, "Last custom rule was not removed")
+            model.resetDefaultExcludes()
+            try check(model.settings.excludes == [".git", "build"], "Reset did not use CLI defaults")
+            try release(directory, "status")
+            try pump(until: { model.status?.total == 17 })
+            try check(model.settings.excludes.isEmpty, "Full status discarded empty rule set")
+            if ownChildren {
+                try pump(until: { events(directory).contains("serve-snapshot") && events(directory).contains("watch-snapshot") })
+            }
+
+            var starts: [String] = []
+            model.childStartObserverForTesting = { starts.append($0) }
+            model.query = "pending"
+            model.rebuildIndex()
+            model.rebuildIndex()
+            model.query = "during"
+            try pump(until: { events(directory).contains("index-snapshot") })
+            pump(for: 0.18)
+            try check(model.isIndexing && starts.isEmpty && model.selectedResult == nil && !model.isSearching,
+                      "Search or child escaped during rebuild")
+            model.query = ""
+            try release(directory, "index")
+            try pump(until: { !model.isIndexing && starts.contains("watch") && starts.contains("serve") })
+            if ownChildren {
+                try pump(until: { ["serve", "watch"].allSatisfy { child in
+                    events(directory).filter { $0 == child }.count == 2
+                } })
+            }
+            let args = try JSONDecoder().decode([String].self, from: Data(contentsOf: directory.appendingPathComponent("index-args.json")))
+            try check(args == ["--rebuild", "--replace-excludes", "/fixture/root"], "GUI did not submit an empty replacement")
+            try check(events(directory).filter { $0 == "index" }.count == 1, "Overlapping rebuild commands")
+            let expected = error == "index" ? "fixture write failed" : "denied fixture directory"
+            try check(model.indexNotice?.contains(expected) == true, "Index error/warning lost after children resumed")
+            try check(model.settings.roots == [error == "index" ? "/fixture/root" : "/fixture/initial-root"],
+                      "Rebuild published wrong configuration")
+        }
+        print("PASS: empty excludes, reset, single rebuild, child recovery and durable partial/failure notices")
+
+        for next in ["recover", "stop", "retry"] {
+            let (model, directory) = try make("slow-stop-\(next)", records: true, roots: true, managesChildren: true)
+            defer {
+                try? release(directory, "retired-serve")
+                try? release(directory, "retired-watch")
+                model.stopWatcher()
+                model.stopSearchService()
+            }
+            try update(directory, ["service_ready": true, "hold_shutdown": true])
+            try release(directory, "bootstrap")
+            try release(directory, "status")
+            model.bootstrapIfNeeded()
+            func childCount(_ child: String) -> Int { events(directory).filter { $0 == child + "-snapshot" }.count }
+            try pump(until: { model.status != nil && childCount("serve") == 1 && childCount("watch") == 1 })
+            let oldWatch = model.watchProcessForTesting
+            model.rebuildIndex()
+            try pump(until: { !model.isIndexing })
+            model.restartSearchService()
+            model.startWatcherIfNeeded()
+            pump(for: 0.1)
+            try check(model.indexNotice?.contains("did not stop") == true && !events(directory).contains("index"),
+                      "Timed out shutdown started index or hid failure")
+            try check(oldWatch?.isRunning == true && model.watchProcessForTesting === oldWatch &&
+                      childCount("serve") == 1 && childCount("watch") == 1, "Timed out children were detached or duplicated")
+            try update(directory, ["hold_shutdown": false])
+            if next == "stop" {
+                model.stopWatcher()
+                model.stopSearchService()
+            } else if next == "retry" {
+                model.rebuildIndex()
+            }
+            try release(directory, "retired-watch")
+            try release(directory, "retired-serve")
+            if next == "stop" {
+                try pump(until: { oldWatch?.isRunning == false })
+                pump(for: 0.15)
+                try check(childCount("watch") == 1 && childCount("serve") == 1, "Late exit undid an explicit stop")
+                continue
+            }
+            if next == "retry" {
+                try pump(until: { events(directory).contains("index") })
+                try check(childCount("watch") == 1 && childCount("serve") == 1, "Late exits restarted children during retry")
+                try release(directory, "index")
+            }
+            try pump(until: { childCount("watch") == 2 && childCount("serve") == 2 })
+            try check(events(directory).filter { $0 == "index" }.count == (next == "retry" ? 1 : 0),
+                      "Late child exits started a rejected rebuild")
+        }
+        print("PASS: delayed child shutdown aborts rebuild, retains ownership, and restores each child once")
+
         for oldRead in ["bootstrap", "status"] {
             let (model, directory) = try make("late-\(oldRead)-after-rebuild", records: false, roots: false)
             let configURL = directory.appendingPathComponent("config.json")
@@ -658,6 +783,23 @@ with open(os.path.join(root, 'events.log'), 'a') as stream:
         func log() -> String { (try? String(contentsOf: events, encoding: .utf8)) ?? "" }
         try check(log().isEmpty, "Pre-cancelled fixture unexpectedly launched")
 
+        model.query = "aliases"
+        try pump(until: { model.results.count == 2 })
+        let first = model.results[0], second = model.results[1]
+        try check(first.path == second.path && first.id != second.id, "Canonical path aliases share a row ID")
+        let generation = model.searchGeneration
+        model.select(second)
+        try check(model.selectedResult?.size == 2 && model.selectedPath?.utf8.elementsEqual(second.path.utf8) == true,
+                  "Selection changed path spelling")
+        model.query = "replacement"
+        try check(model.selectedResult == nil && model.results.isEmpty && model.isSearching, "Old row actionable during debounce")
+        try pump(until: { model.selectedResult?.basename == "replacement" })
+        model.query = "aliases"
+        try pump(until: { model.results.count == 2 })
+        try check(!model.select(second, generation: generation) && model.selectedResult?.size == 1,
+                  "Stale row callback selected an entry in the new generation")
+        print("PASS: byte-exact result identity and inactive stale rows during and after replacement")
+
         model.query = "transport-cancelled"
         try pump(until: { SearchProtocol.count("transport-cancelled") == 1 })
         pump(for: 0.15)
@@ -666,7 +808,8 @@ with open(os.path.join(root, 'events.log'), 'a') as stream:
         try check(log().isEmpty, "Current-generation transport cancellation launched CLI fallback")
         let cancellationState = "CHECK: unchanged query transport-cancelled, requests=1, CLI fallback=false, isSearching=\(model.isSearching)\n"
         FileHandle.standardOutput.write(Data(cancellationState.utf8))
-        try check(!model.isSearching, "Current-generation transport cancellation left isSearching=true with no active task")
+        try check(!model.isSearching && model.selectedResult == nil && model.results.isEmpty,
+                  "Current-generation cancellation left busy state or old selection")
         print("PASS: current-generation transport cancellation stops busy without CLI fallback")
 
         model.query = "delayed"
@@ -690,7 +833,8 @@ with open(os.path.join(root, 'events.log'), 'a') as stream:
         for query in ["busy", "limited"] {
             model.query = query
             try pump(until: { !model.isSearching && SearchProtocol.count(query) == 6 }, timeout: 6)
-            try check(model.message.contains("busy"), "Exhausted backpressure did not report busy")
+            try check(model.message.contains("busy") && model.selectedResult == nil && model.results.isEmpty,
+                      "Exhausted backpressure lost the notice or left an old selection")
             try check(log().isEmpty, "503/429 bypassed service limit via CLI fallback")
         }
         let recoveryStarted = ProcessInfo.processInfo.systemUptime
@@ -721,6 +865,11 @@ with open(os.path.join(root, 'events.log'), 'a') as stream:
             "start cli-latest", "end cli-latest"
         ], "CLI executions overlapped or stale results won: \(lines)")
         print("PASS: single-flight CLI cancels obsolete child before launching latest")
+
+        model.query = "cli-failed"
+        try pump(until: { !model.isSearching && model.message.contains("fixture search failed") })
+        try check(model.selectedResult == nil && model.results.isEmpty, "Failed CLI search left an old selection")
+        print("PASS: failed CLI search leaves no actionable row")
 
         model.query = "cli-slow-clear"
         try pump(until: { log().contains("start cli-slow-clear\n") })

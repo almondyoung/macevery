@@ -430,6 +430,18 @@ def run_view(binary, variant, mode, database, directory, args, metrics, total):
                             and status.get('last_refresh_method') == ('incremental' if stage_index else 'startup_full')
                             and status.get('last_fallback_reason') is None,
                             'Memory probe update did not remain incremental')
+                elif variant == 'candidate':
+                    # The rename and metadata update preserve the same row ID.
+                    # Only the deletion needs a recount.
+                    recounts = int(stage == 'delete')
+                    updates = stage_index - recounts
+                    method = {'initial': 'startup_full', 'delete': 'fallback_full'}.get(stage, 'sqlite_updates')
+                    require(status.get('reload_count') == status.get('reload_attempts') == recounts
+                            and status.get('incremental_attempts') == stage_index
+                            and status.get('incremental_applies') == status.get('incremental_change_ids') == updates
+                            and status.get('last_refresh_method') == method
+                            and status.get('last_fallback_reason') == ('backend_not_packed' if recounts else None),
+                            'SQLite probe did not reuse only the count-preserving updates')
                 else:
                     require(status.get('reload_count') == status.get('reload_attempts') == stage_index
                             and status.get('incremental_applies') == status.get('incremental_attempts') == 0

@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
+
+const PATH_KEYS: &str = "schema_path_lower_backfilled_v2";
+const NFC_KEYS: &str = "schema_unicode_nfc_backfilled_v1";
 
 const DELETE_PATH_PREFIX_SQL: &str = "DELETE FROM files
     WHERE path = ?1 COLLATE BINARY
@@ -151,7 +155,7 @@ pub struct ContentStamp {
 
 pub const FILE_CHANGE_RETENTION: i64 = 16_384;
 pub const FILE_CHANGE_PRUNE_INTERVAL: i64 = 1_024;
-const MAX_FILE_CHANGE_BATCH: usize = 4_096;
+pub(crate) const MAX_FILE_CHANGE_BATCH: usize = 4_096;
 pub const FILE_CHANGE_MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -790,21 +794,10 @@ impl Database {
             self.conn
                 .execute_batch("ALTER TABLE files ADD COLUMN path_lower TEXT;")?;
         }
-        if self.get_meta("schema_path_lower_backfilled_v2")?.as_deref() != Some("1") {
-            self.backfill_path_lower()?;
-            self.set_meta("schema_path_lower_backfilled_v2", "1")?;
-        }
+        self.migrate_search_keys()?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_files_path_lower ON files(path_lower);",
         )?;
-        if self
-            .get_meta("schema_unicode_nfc_backfilled_v1")?
-            .as_deref()
-            != Some("1")
-        {
-            self.backfill_unicode_nfc()?;
-            self.set_meta("schema_unicode_nfc_backfilled_v1", "1")?;
-        }
         self.init_content_revision()?;
         self.init_file_changes()?;
         Ok(())
@@ -856,6 +849,21 @@ impl Database {
             let _ = self.rollback();
         }
         migration
+    }
+
+    pub(crate) fn search_keys_ready(&self) -> Result<bool> {
+        Ok(self.get_meta(PATH_KEYS)?.as_deref() == Some("1")
+            && self.get_meta(NFC_KEYS)?.as_deref() == Some("1"))
+    }
+
+    pub(crate) fn record_count(&self) -> Result<i64> {
+        let mut stmt = self.conn.prepare("SELECT COUNT(*) FROM files;")?;
+        if matches!(stmt.step()?, Step::Row) {
+            if let Some(count) = stmt.column_i64(0) {
+                return Ok(count);
+            }
+        }
+        Err(MacEveryError::Sqlite("missing record count".into()))
     }
 
     pub fn has_change_journal(&self) -> Result<bool> {
@@ -990,6 +998,42 @@ impl Database {
         )
     }
 
+    /// Only same-ID updates without a hidden REPLACE victim preserve the
+    /// previous total. Revision is an INTEGER PRIMARY KEY, so the complete
+    /// span must match the predicate, including any repeated updates.
+    pub(crate) fn updated_ids_since(
+        &self,
+        base: &ContentStamp,
+        target: &ContentStamp,
+    ) -> Result<Option<usize>> {
+        let Some(span) = target.revision.checked_sub(base.revision) else {
+            return Ok(None);
+        };
+        if self.conn.is_autocommit()
+            || base.database_id != target.database_id
+            || base.file_identity != target.file_identity
+            || !(1..=MAX_FILE_CHANGE_BATCH as i64).contains(&span)
+            || !self.has_change_journal()?
+            || !self.search_keys_ready()?
+        {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT COUNT(DISTINCT old_id) FROM macevery_file_changes
+             WHERE revision > ?1 AND revision <= ?2 AND typeof(old_id)='integer'
+               AND old_id IS new_id AND conflict_id IS NULL
+             HAVING COUNT(*) = ?3 AND
+               (SELECT journal_floor FROM macevery_content_state WHERE singleton=1) <= ?1;",
+        )?;
+        stmt.bind_i64(1, Some(base.revision))?;
+        stmt.bind_i64(2, Some(target.revision))?;
+        stmt.bind_i64(3, Some(span))?;
+        Ok(match stmt.step()? {
+            Step::Row => stmt.column_i64(0).map(|n| n as usize),
+            Step::Done => None,
+        })
+    }
+
     fn file_changes_since_with_byte_limit(
         &self,
         base: &ContentStamp,
@@ -997,6 +1041,26 @@ impl Database {
         max_ids: usize,
         max_payload_bytes: usize,
     ) -> Result<FileChangeRead> {
+        self.read_file_changes(
+            base,
+            max_events.min(MAX_FILE_CHANGE_BATCH),
+            max_ids.min(MAX_FILE_CHANGE_BATCH),
+            max_payload_bytes,
+            None,
+        )
+    }
+
+    // The service can drain a larger retained window in one pinned snapshot.
+    // The public single-batch API keeps its original hard limits.
+    pub(crate) fn read_file_changes(
+        &self,
+        base: &ContentStamp,
+        max_events: usize,
+        max_ids: usize,
+        max_payload_bytes: usize,
+        deadline: Option<Instant>,
+    ) -> Result<FileChangeRead> {
+        let expired = || deadline.is_some_and(|end| Instant::now() >= end);
         if self.conn.is_autocommit() {
             return Err(MacEveryError::Sqlite(
                 "file_changes_since requires an active read transaction".into(),
@@ -1034,7 +1098,7 @@ impl Database {
             .revision
             .checked_sub(base.revision)
             .ok_or_else(|| MacEveryError::Sqlite("invalid revision span".into()))?;
-        if span as u64 > max_events.min(MAX_FILE_CHANGE_BATCH) as u64 {
+        if span as u64 > max_events as u64 {
             return fallback("event_limit");
         }
         let mut events = self.conn.prepare("SELECT revision,old_id,new_id,conflict_id FROM macevery_file_changes WHERE revision > ?1 AND revision <= ?2 ORDER BY revision;")?;
@@ -1043,6 +1107,9 @@ impl Database {
         let mut previous = base.revision;
         let mut ids = BTreeSet::new();
         while let Step::Row = events.step()? {
+            if previous % 256 == 0 && expired() {
+                return fallback("journal_time_limit");
+            }
             let Some(revision) = events.column_i64(0) else {
                 return fallback("history_gap");
             };
@@ -1055,7 +1122,7 @@ impl Database {
                 if let Some(id) = events.column_i64(column) {
                     has_id = true;
                     ids.insert(id);
-                    if ids.len() > max_ids.min(MAX_FILE_CHANGE_BATCH) {
+                    if ids.len() > max_ids {
                         return fallback("id_limit");
                     }
                 }
@@ -1074,6 +1141,9 @@ impl Database {
         let mut changes = Vec::with_capacity(ids.len());
         let mut payload_bytes = 0usize;
         for id in ids {
+            if changes.len() % 256 == 0 && expired() {
+                return fallback("journal_time_limit");
+            }
             rows.reset()?;
             rows.bind_i64(1, Some(id))?;
             let record = match rows.step()? {
@@ -1100,6 +1170,9 @@ impl Database {
                 Step::Done => None,
             };
             changes.push(FileChange { id, record });
+        }
+        if expired() {
+            return fallback("journal_time_limit");
         }
         Ok(FileChangeRead::Available { target, changes })
     }
@@ -1202,40 +1275,57 @@ impl Database {
         let Some((path, lower, upper)) = path_prefix_bounds(path) else {
             return Ok(());
         };
-        if path.is_ascii() {
+        if !crate::unicode::may_have_nfc_alias(&path) {
             let mut stmt = self.conn.prepare(DELETE_PATH_PREFIX_SQL)?;
             stmt.bind_text(1, Some(&path))?;
             stmt.bind_text(2, Some(&lower))?;
             stmt.bind_text(3, Some(&upper))?;
             return expect_done(stmt.step()?);
         }
-        let folded = crate::unicode::fold_for_search(&path);
+        self.delete_nfc_scope(&path, &lower, &upper, None, None)?;
+        Ok(())
+    }
+
+    // Both binary and folded indexes may contribute candidates. The latter
+    // includes case siblings, so always recheck the original spelling.
+    fn delete_nfc_scope(
+        &self,
+        path: &str,
+        lower: &str,
+        upper: &str,
+        before: Option<i64>,
+        seen: Option<&SeenIds>,
+    ) -> Result<u64> {
+        let folded = crate::unicode::fold_for_search(path);
         let Some((f_root, f_lower, f_upper)) = path_prefix_bounds(&folded) else {
-            return Ok(());
+            return Ok(0);
         };
         let ids = self.collect_matching_ids(
             "SELECT id, path FROM files
-             WHERE (path_lower = ?1 COLLATE BINARY
-                    OR (path_lower >= ?2 COLLATE BINARY AND path_lower < ?3 COLLATE BINARY))
-                OR (path = ?4 COLLATE BINARY
-                    OR (path >= ?5 COLLATE BINARY AND path < ?6 COLLATE BINARY));",
+             WHERE (?7 IS NULL OR indexed_at < ?7)
+               AND ((path_lower = ?1 COLLATE BINARY
+                     OR (path_lower >= ?2 COLLATE BINARY AND path_lower < ?3 COLLATE BINARY))
+                    OR (path = ?4 COLLATE BINARY
+                        OR (path >= ?5 COLLATE BINARY AND path < ?6 COLLATE BINARY)));",
             |stmt| {
                 stmt.bind_text(1, Some(&f_root))?;
                 stmt.bind_text(2, Some(&f_lower))?;
                 stmt.bind_text(3, Some(&f_upper))?;
-                stmt.bind_text(4, Some(&path))?;
-                stmt.bind_text(5, Some(&lower))?;
-                stmt.bind_text(6, Some(&upper))?;
-                Ok(())
+                stmt.bind_text(4, Some(path))?;
+                stmt.bind_text(5, Some(lower))?;
+                stmt.bind_text(6, Some(upper))?;
+                stmt.bind_i64(7, before)
             },
-            |row_path| is_nfc_path_or_descendant(row_path, &path),
+            |id, row_path| {
+                !seen.is_some_and(|seen| seen.contains(id))
+                    && is_nfc_path_or_descendant(row_path, path)
+            },
         )?;
-        self.delete_ids(&ids)?;
-        Ok(())
+        self.delete_ids(&ids)
     }
 
     pub fn delete_path_exact(&self, path: &str) -> Result<()> {
-        if path.is_ascii() {
+        if !crate::unicode::may_have_nfc_alias(path) {
             let mut stmt = self.conn.prepare("DELETE FROM files WHERE path = ?1;")?;
             stmt.bind_text(1, Some(path))?;
             return expect_done(stmt.step()?);
@@ -1248,14 +1338,14 @@ impl Database {
                 stmt.bind_text(2, Some(path))?;
                 Ok(())
             },
-            |row_path| crate::unicode::paths_nfc_eq(row_path, path),
+            |_, row_path| crate::unicode::paths_nfc_eq(row_path, path),
         )?;
         self.delete_ids(&ids)?;
         Ok(())
     }
 
     pub(crate) fn delete_nfc_aliases_for_path(&self, path: &str) -> Result<u64> {
-        if path.is_ascii() {
+        if !crate::unicode::may_have_nfc_alias(path) {
             return Ok(0);
         }
         let folded = crate::unicode::fold_for_search(path);
@@ -1266,7 +1356,7 @@ impl Database {
                 stmt.bind_text(2, Some(path))?;
                 Ok(())
             },
-            |row_path| crate::unicode::paths_nfc_eq(row_path, path),
+            |_, row_path| crate::unicode::paths_nfc_eq(row_path, path),
         )?;
         self.delete_ids(&ids)
     }
@@ -1282,7 +1372,7 @@ impl Database {
                     .column_text(0)
                     .and_then(|value| FileKind::parse(&value)));
             }
-            Step::Done if path.is_ascii() => return Ok(None),
+            Step::Done if !crate::unicode::may_have_nfc_alias(path) => return Ok(None),
             Step::Done => {}
         }
         drop(stmt);
@@ -1311,7 +1401,7 @@ impl Database {
             let Some((root, lower, upper)) = path_prefix_bounds(&root_text) else {
                 continue;
             };
-            if root.is_ascii() {
+            if !crate::unicode::may_have_nfc_alias(&root) {
                 stmt.reset()?;
                 stmt.bind_i64(1, Some(indexed_at))?;
                 stmt.bind_text(2, Some(&root))?;
@@ -1321,30 +1411,7 @@ impl Database {
                 deleted += self.conn.changes();
                 continue;
             }
-            let folded = crate::unicode::fold_for_search(&root);
-            let Some((f_root, f_lower, f_upper)) = path_prefix_bounds(&folded) else {
-                continue;
-            };
-            let ids = self.collect_matching_ids(
-                "SELECT id, path FROM files
-                 WHERE indexed_at < ?1
-                   AND ((path_lower = ?2 COLLATE BINARY
-                         OR (path_lower >= ?3 COLLATE BINARY AND path_lower < ?4 COLLATE BINARY))
-                        OR (path = ?5 COLLATE BINARY
-                            OR (path >= ?6 COLLATE BINARY AND path < ?7 COLLATE BINARY)));",
-                |select| {
-                    select.bind_i64(1, Some(indexed_at))?;
-                    select.bind_text(2, Some(&f_root))?;
-                    select.bind_text(3, Some(&f_lower))?;
-                    select.bind_text(4, Some(&f_upper))?;
-                    select.bind_text(5, Some(&root))?;
-                    select.bind_text(6, Some(&lower))?;
-                    select.bind_text(7, Some(&upper))?;
-                    Ok(())
-                },
-                |row_path| is_nfc_path_or_descendant(row_path, &root),
-            )?;
-            deleted += self.delete_ids(&ids)?;
+            deleted += self.delete_nfc_scope(&root, &lower, &upper, Some(indexed_at), None)?;
         }
         Ok(deleted)
     }
@@ -1366,36 +1433,8 @@ impl Database {
             let Some((root, lower, upper)) = path_prefix_bounds(&root_text) else {
                 continue;
             };
-            if !root.is_ascii() {
-                let folded = crate::unicode::fold_for_search(&root);
-                let Some((f_root, f_lower, f_upper)) = path_prefix_bounds(&folded) else {
-                    continue;
-                };
-                let stale = self.collect_matching_ids(
-                    "SELECT id, path FROM files
-                     WHERE (path_lower = ?1 COLLATE BINARY
-                            OR (path_lower >= ?2 COLLATE BINARY AND path_lower < ?3 COLLATE BINARY))
-                        OR (path = ?4 COLLATE BINARY
-                            OR (path >= ?5 COLLATE BINARY AND path < ?6 COLLATE BINARY));",
-                    |select| {
-                        select.bind_text(1, Some(&f_root))?;
-                        select.bind_text(2, Some(&f_lower))?;
-                        select.bind_text(3, Some(&f_upper))?;
-                        select.bind_text(4, Some(&root))?;
-                        select.bind_text(5, Some(&lower))?;
-                        select.bind_text(6, Some(&upper))?;
-                        Ok(())
-                    },
-                    |row_path| is_nfc_path_or_descendant(row_path, &root),
-                )?;
-                for id in stale {
-                    if !seen.contains(id) {
-                        delete.reset()?;
-                        delete.bind_i64(1, Some(id))?;
-                        expect_done(delete.step()?)?;
-                        deleted += self.conn.changes();
-                    }
-                }
+            if crate::unicode::may_have_nfc_alias(&root) {
+                deleted += self.delete_nfc_scope(&root, &lower, &upper, None, Some(seen))?;
                 continue;
             }
             let mut cursor = root.clone();
@@ -1444,7 +1483,7 @@ impl Database {
         &self,
         sql: &str,
         bind: impl FnOnce(&mut Statement<'_>) -> Result<()>,
-        mut matches: impl FnMut(&str) -> bool,
+        mut matches: impl FnMut(i64, &str) -> bool,
     ) -> Result<Vec<i64>> {
         let mut select = self.conn.prepare(sql)?;
         bind(&mut select)?;
@@ -1454,7 +1493,7 @@ impl Database {
                 .column_i64(0)
                 .ok_or_else(|| MacEveryError::Sqlite("NULL ID during path cleanup".into()))?;
             if let Some(row_path) = select.column_str(1) {
-                if matches(row_path) {
+                if matches(id, row_path) {
                     ids.push(id);
                 }
             }
@@ -1890,131 +1929,110 @@ impl Database {
         Ok(false)
     }
 
-    fn backfill_path_lower(&self) -> Result<()> {
-        let mut read_stmt = self.conn.prepare(
-            "SELECT id, path FROM files WHERE path_lower IS NULL OR path_lower = lower(path);",
-        )?;
-        let mut updates: Vec<(i64, String)> = Vec::new();
-        while let Step::Row = read_stmt.step()? {
-            let id = read_stmt.column_i64(0).unwrap_or(0);
-            if let Some(path) = read_stmt.column_text(1) {
-                let lowered = crate::unicode::fold_for_search(&path).into_owned();
-                updates.push((id, lowered));
-            }
-        }
-        drop(read_stmt);
-
-        if updates.is_empty() {
+    fn migrate_search_keys(&self) -> Result<()> {
+        if self.search_keys_ready()? {
             return Ok(());
         }
-
-        self.conn.execute_batch("BEGIN;")?;
+        // Pin IDs and paths before reading. Recheck after acquiring the write
+        // lock in case another opener finished the migration while we waited.
+        self.begin()?;
         let result = (|| {
-            let mut stmt = self
-                .conn
-                .prepare("UPDATE files SET path_lower = ?1 WHERE id = ?2;")?;
-            for (id, lowered) in &updates {
-                stmt.reset()?;
-                stmt.bind_text(1, Some(lowered))?;
-                stmt.bind_i64(2, Some(*id))?;
-                expect_done(stmt.step()?)?;
+            let legacy = self.get_meta(PATH_KEYS)?.as_deref() != Some("1");
+            let nfc = self.get_meta(NFC_KEYS)?.as_deref() != Some("1");
+            if legacy || nfc {
+                self.backfill_search_keys(legacy, nfc)?;
+                self.set_meta(PATH_KEYS, "1")?;
+                self.set_meta(NFC_KEYS, "1")?;
             }
-            Ok(())
+            self.commit()
         })();
-        match result {
-            Ok(()) => self.conn.execute_batch("COMMIT;"),
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
-            }
+        if result.is_err() {
+            let _ = self.rollback();
         }
+        result
     }
 
-    fn backfill_unicode_nfc(&self) -> Result<()> {
-        struct UnicodeNfcUpdate {
-            id: i64,
-            path_lower: Option<String>,
-            basename_lower: Option<String>,
-            ext_lower: Option<String>,
-        }
-
-        let mut read_stmt = self.conn.prepare(
-            "SELECT id, path, basename, path_lower, basename_lower, ext_lower FROM files;",
+    fn backfill_search_keys(&self, legacy: bool, nfc: bool) -> Result<()> {
+        const PAGE_BYTES: usize = 1024 * 1024;
+        let mut write = self.conn.prepare(
+            "UPDATE files SET path_lower = ?1, basename_lower = ?2, ext_lower = ?3 WHERE id = ?4;",
         )?;
-        let mut updates: Vec<UnicodeNfcUpdate> = Vec::new();
-        while let Step::Row = read_stmt.step()? {
-            let id = read_stmt.column_i64(0).unwrap_or(0);
-            let Some(path) = read_stmt.column_str(1) else {
-                continue;
-            };
-            let basename = read_stmt.column_str(2);
-            let path_lower_cur = read_stmt.column_str(3);
-            let basename_lower_cur = read_stmt.column_str(4);
-            let ext_lower_cur = read_stmt.column_str(5);
-            if path.is_ascii()
-                && basename.is_none_or(str::is_ascii)
-                && ext_lower_cur.is_none_or(str::is_ascii)
-                && path_lower_cur.is_some_and(|value| !value.is_empty())
-            {
-                continue;
-            }
-            let desired_path_lower = crate::unicode::fold_for_search(path);
-            let desired_basename_lower =
-                basename.map(|value| crate::unicode::fold_for_search(value).into_owned());
-            let desired_ext_lower =
-                ext_lower_cur.map(|value| crate::unicode::fold_for_search(value).into_owned());
-            let path_changed = path_lower_cur != Some(desired_path_lower.as_ref());
-            let basename_changed = desired_basename_lower
-                .as_deref()
-                .is_some_and(|desired| basename_lower_cur != Some(desired));
-            let ext_changed = desired_ext_lower
-                .as_deref()
-                .is_some_and(|desired| ext_lower_cur != Some(desired));
-            if path_changed || basename_changed || ext_changed {
-                updates.push(UnicodeNfcUpdate {
-                    id,
-                    path_lower: path_changed.then(|| desired_path_lower.into_owned()),
-                    basename_lower: if basename_changed {
-                        desired_basename_lower
-                    } else {
-                        None
-                    },
-                    ext_lower: if ext_changed { desired_ext_lower } else { None },
-                });
-            }
-        }
-        drop(read_stmt);
-
-        if updates.is_empty() {
-            return Ok(());
-        }
-
-        self.conn.execute_batch("BEGIN;")?;
-        let result = (|| {
-            let mut stmt = self.conn.prepare(
-                "UPDATE files
-                 SET path_lower = COALESCE(?1, path_lower),
-                     basename_lower = COALESCE(?2, basename_lower),
-                     ext_lower = COALESCE(?3, ext_lower)
-                 WHERE id = ?4;",
+        let mut next = Some(i64::MIN);
+        while let Some(first) = next.take() {
+            let mut rows = self.conn.prepare(
+                "SELECT id, path, basename, path_lower, basename_lower, ext_lower,
+                        CASE WHEN ?2 THEN path_lower IS NULL OR path_lower = lower(path) ELSE 0 END
+                 FROM files WHERE id >= ?1 ORDER BY id LIMIT 512;",
             )?;
-            for update in &updates {
-                stmt.reset()?;
-                stmt.bind_text(1, update.path_lower.as_deref())?;
-                stmt.bind_text(2, update.basename_lower.as_deref())?;
-                stmt.bind_text(3, update.ext_lower.as_deref())?;
-                stmt.bind_i64(4, Some(update.id))?;
-                expect_done(stmt.step()?)?;
+            rows.bind_i64(1, Some(first))?;
+            rows.bind_i64(2, Some(i64::from(legacy)))?;
+            let mut updates = Vec::new();
+            let mut bytes = 0usize;
+            while let Step::Row = rows.step()? {
+                let id = rows
+                    .column_i64(0)
+                    .ok_or_else(|| MacEveryError::Sqlite("missing row id".into()))?;
+                next = id.checked_add(1);
+                let path = rows
+                    .column_str(1)
+                    .ok_or_else(|| MacEveryError::Sqlite("invalid path".into()))?;
+                let name = rows
+                    .column_str(2)
+                    .ok_or_else(|| MacEveryError::Sqlite("invalid basename".into()))?;
+                let old_path = rows.column_str(3);
+                let old_name = rows.column_str(4);
+                let ext = rows.column_str(5);
+                let normalize = nfc
+                    && (!path.is_ascii()
+                        || !name.is_ascii()
+                        || ext.is_some_and(|s| !s.is_ascii())
+                        || old_path.is_none_or(str::is_empty));
+                if !normalize && rows.column_i64(6) != Some(1) {
+                    continue;
+                }
+                let folded_path = crate::unicode::fold_for_search(path);
+                let folded_name = if normalize {
+                    crate::unicode::fold_for_search(name)
+                } else {
+                    old_name.unwrap_or(name).into()
+                };
+                let folded_ext = ext.map(|value| {
+                    if normalize {
+                        crate::unicode::fold_for_search(value)
+                    } else {
+                        value.into()
+                    }
+                });
+                if old_path != Some(folded_path.as_ref())
+                    || old_name != Some(folded_name.as_ref())
+                    || ext != folded_ext.as_deref()
+                {
+                    bytes += folded_path.len()
+                        + folded_name.len()
+                        + folded_ext.as_deref().map_or(0, str::len);
+                    updates.push((
+                        id,
+                        folded_path.into_owned(),
+                        folded_name.into_owned(),
+                        folded_ext.map(|s| s.into_owned()),
+                    ));
+                    // At most one oversized row beyond the byte budget.
+                    if bytes >= PAGE_BYTES {
+                        break;
+                    }
+                }
             }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => self.conn.execute_batch("COMMIT;"),
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-                Err(err)
+            drop(rows);
+            for (id, path, name, ext) in updates {
+                write.reset()?;
+                write.bind_text(1, Some(&path))?;
+                write.bind_text(2, Some(&name))?;
+                write.bind_text(3, ext.as_deref())?;
+                write.bind_i64(4, Some(id))?;
+                expect_done(write.step()?)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -3828,6 +3846,23 @@ mod content_revision_tests {
 
         std::fs::write(&existing_path, b"after-change-longer").unwrap();
         std::fs::write(root.join("created-after.txt"), b"new").unwrap();
+        let config = db.roots_and_excludes().unwrap();
+        let failed = crate::scanner::index_paths(
+            &db,
+            &crate::scanner::IndexRequest {
+                roots: vec![root.clone()],
+                excludes: vec!["changed-rule".into()],
+                rebuild: true,
+            },
+        )
+        .unwrap_err();
+        assert!(failed.to_string().contains("FOREIGN KEY constraint failed"));
+        assert!(db.conn.is_autocommit());
+        assert_eq!(db.roots_and_excludes().unwrap(), config);
+        assert_eq!(db.all_records().unwrap(), before_rows);
+        assert_eq!(db.content_stamp().unwrap(), before);
+        assert_eq!(journal(), before_journal);
+        assert_eq!(metadata(), before_metadata);
         let error = crate::scanner::refresh_path(&db, &root, &[]).unwrap_err();
         assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
         // A failed SQLite COMMIT leaves its transaction active. The production
@@ -4733,6 +4768,46 @@ mod unicode_nfc_tests {
     }
 
     #[test]
+    fn key_migration_rolls_back_earlier_pages_and_retries_signed_ids() {
+        let temp = TempDb::new("migration-pages");
+        let db = Database::open(temp.path.clone()).unwrap();
+        db.conn.execute_batch(
+            "DELETE FROM meta WHERE key IN ('schema_unicode_nfc_backfilled_v1','schema_path_lower_backfilled_v2');
+             WITH RECURSIVE seq(id) AS (SELECT 0 UNION ALL SELECT id+1 FROM seq WHERE id<519),
+             ids(id) AS (SELECT id FROM seq UNION ALL SELECT -9223372036854775808 UNION ALL SELECT 9223372036854775807)
+             INSERT INTO files(id,path,basename,basename_lower,kind,indexed_at)
+                SELECT id, '/É/'||id, 'É', 'É', 'file', 1 FROM ids;
+             CREATE TRIGGER fail_last BEFORE UPDATE ON files WHEN OLD.id = 9223372036854775807
+             BEGIN SELECT RAISE(ABORT, 'last migration page'); END;"
+        ).unwrap();
+        let before = db.content_stamp().unwrap();
+        assert!(db
+            .init()
+            .unwrap_err()
+            .to_string()
+            .contains("last migration page"));
+        assert_eq!(db.content_stamp().unwrap(), before);
+        assert_eq!(db.get_meta(PATH_KEYS).unwrap(), None);
+        assert_eq!(db.get_meta(NFC_KEYS).unwrap(), None);
+        assert!(db
+            .all_records()
+            .unwrap()
+            .iter()
+            .all(|r| r.basename_lower == "É"));
+        db.conn.execute_batch("DROP TRIGGER fail_last;").unwrap();
+        db.init().unwrap();
+        assert!(db.search_keys_ready().unwrap());
+        let rows = db.all_records().unwrap();
+        assert_eq!(rows.len(), 522);
+        assert!(rows.iter().all(|r| r.path_lower == format!("/é/{}", r.id)
+            && r.path == format!("/É/{}", r.id)
+            && r.basename_lower == "é"));
+        let after = db.content_stamp().unwrap();
+        db.init().unwrap();
+        assert_eq!(db.content_stamp().unwrap(), after);
+    }
+
+    #[test]
     fn opens_legacy_nfd_rows_and_backfills_folded_keys_once() {
         let temp = TempDb::new("legacy-backfill");
         {
@@ -4785,6 +4860,72 @@ mod unicode_nfc_tests {
         drop(reopened);
         let third = Database::open(temp.path.clone()).unwrap();
         assert_eq!(third.content_stamp().unwrap(), stamp_before);
+    }
+
+    #[test]
+    fn ascii_nfc_aliases_use_case_sensitive_exact_scope_and_preserve_raw_spelling() {
+        let temp = TempDb::new("ascii-aliases");
+        let db = Database::open(temp.path.clone()).unwrap();
+        for (ascii, alias) in [("K", "K"), (";", "\u{037e}"), ("`", "\u{1fef}")] {
+            let raw = format!("/Root/{ascii}");
+            let other = format!("/Root/{alias}");
+            let differently_cased = format!("/root/{ascii}");
+            for path in [&other, &differently_cased] {
+                db.upsert_file(&FileRecord::new(path.clone(), FileKind::Directory, 1))
+                    .unwrap();
+            }
+            assert_eq!(db.kind_for_path(&raw).unwrap(), Some(FileKind::Directory));
+            db.upsert_file(&FileRecord::new(raw.clone(), FileKind::File, 2))
+                .unwrap();
+            assert_eq!(db.kind_for_path(&raw).unwrap(), Some(FileKind::File));
+            assert_eq!(db.delete_nfc_aliases_for_path(&raw).unwrap(), 1);
+            assert!(db.all_records().unwrap().iter().any(|r| r.path == raw));
+            db.delete_path_exact(&other).unwrap();
+            assert_eq!(db.kind_for_path(&raw).unwrap(), None);
+            db.upsert_file(&FileRecord::new(other, FileKind::File, 3))
+                .unwrap();
+            db.delete_path_exact(&raw).unwrap();
+            assert_eq!(db.kind_for_path(&raw).unwrap(), None);
+            assert_eq!(
+                db.kind_for_path(&differently_cased).unwrap(),
+                Some(FileKind::Directory)
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_nfc_aliases_obey_component_generation_and_seen_id_boundaries() {
+        let temp = TempDb::new("ascii-scope");
+        let db = Database::open(temp.path.clone()).unwrap();
+        let roots = [PathBuf::from("/X/K/")];
+        for (path, generation) in [
+            ("/X/K/old", 1),
+            ("/X/K/old", 1),
+            ("/X/K/seen", 2),
+            ("/X/K/unseen", 2),
+            ("/X/K/unseen", 2),
+            ("/X/k/keep", 1),
+            ("/X/Kit/keep", 1),
+        ] {
+            db.upsert_file(&FileRecord::new(path.into(), FileKind::File, generation))
+                .unwrap();
+        }
+        db.begin().unwrap();
+        assert_eq!(db.delete_stale_under_roots(&roots, 2).unwrap(), 2);
+        let mut seen = SeenIds::new(1);
+        let rows = db.all_records().unwrap();
+        assert!(seen.insert(rows.iter().find(|r| r.path == "/X/K/seen").unwrap().id));
+        assert_eq!(db.delete_unseen_under_roots(&roots, &seen).unwrap(), 2);
+        assert_eq!(db.kind_for_path("/X/K/seen").unwrap(), Some(FileKind::File));
+        db.delete_path_prefix("/X/K/").unwrap();
+        db.commit().unwrap();
+        let left: Vec<_> = db
+            .all_records()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(left, ["/X/k/keep", "/X/Kit/keep"]);
     }
 
     #[test]

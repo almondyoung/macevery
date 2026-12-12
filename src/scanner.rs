@@ -1,5 +1,5 @@
 use crate::db::{Database, FileUpsert, SCANNER_SEEN_MAX_PAGES};
-use crate::error::Result;
+use crate::error::{MacEveryError, Result};
 use crate::model::{FileKind, FileRecord};
 use std::borrow::Cow;
 use std::fs;
@@ -31,8 +31,35 @@ pub struct IndexSummary {
 }
 
 pub fn index_paths(db: &Database, request: &IndexRequest) -> Result<IndexSummary> {
+    if request.roots.is_empty() {
+        return Err(MacEveryError::Cli(
+            "index requires at least one root".into(),
+        ));
+    }
+    let matcher = ExcludeMatcher::new(&crate::config::runtime_excludes(
+        request.excludes.clone(),
+        db.path(),
+    ));
+    // Fail before a potentially large DELETE. Recheck scan-time I/O failures
+    // below as a mount can disappear between validation and enumeration.
     if request.rebuild {
-        db.clear_index()?;
+        for root in &request.roots {
+            if matcher.is_excluded(root) {
+                return Err(MacEveryError::Cli(format!(
+                    "index root {} is excluded",
+                    root.display()
+                )));
+            }
+            fs::symlink_metadata(root)
+                .and_then(|meta| {
+                    if meta.is_dir() {
+                        fs::read_dir(root).map(drop)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(|e| MacEveryError::Cli(format!("index root {}: {e}", root.display())))?;
+        }
     }
 
     let roots = request
@@ -40,28 +67,45 @@ pub fn index_paths(db: &Database, request: &IndexRequest) -> Result<IndexSummary
         .iter()
         .map(|path| path.to_string_lossy().to_string())
         .collect::<Vec<_>>();
-    db.set_roots(&roots)?;
-    db.set_excludes(&request.excludes)?;
-
     let mut summary = IndexSummary::default();
-    let matcher = ExcludeMatcher::new(&request.excludes);
     db.begin()?;
     let result = (|| {
+        if request.rebuild {
+            db.clear_index()?;
+        }
+        db.set_roots(&roots)?;
+        db.set_excludes(&request.excludes)?;
+
+        // Capture *before* walking: the next watcher must replay changes
+        // made while we were scanning, even if the old roots were different.
+        let boundary = request.rebuild.then(crate::watch::current_event_id);
         let indexed_at = now_index_generation();
         let mut upsert = db.prepare_file_upsert()?;
         for root in &request.roots {
+            let from = summary.retry_paths.len();
             scan_path(&mut upsert, root, &matcher, indexed_at, &mut summary)?;
+            if request.rebuild && summary.retry_paths[from..].contains(root) {
+                return Err(MacEveryError::Cli(format!(
+                    "cannot fully read index root {}",
+                    root.display()
+                )));
+            }
         }
         drop(upsert);
         if !request.rebuild {
             cleanup_stale_if_complete(db, &request.roots, indexed_at, &mut summary)?;
         }
+        if !summary.warnings.is_empty() {
+            // The one-shot command cannot retain watch's retry plan in RAM.
+            // Zero forces startup recovery even if no more events arrive.
+            db.set_meta(crate::watch::META_LAST_EVENT_ID, "0")?;
+        } else if let Some(id) = boundary {
+            db.set_meta(crate::watch::META_LAST_EVENT_ID, &id.to_string())?;
+        }
         db.set_meta("last_indexed_at", &now_epoch().to_string())?;
         Ok(())
     })();
-
     finish_write(db, result)?;
-
     Ok(summary)
 }
 
@@ -79,6 +123,117 @@ pub(crate) fn refresh_path_legacy(
     refresh_path_with_budget(db, path, excludes, None)
 }
 
+fn refresh_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    // Permission and transient I/O errors are not evidence of deletion.
+    Ok(match fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(err) => return Err(err.into()),
+    })
+}
+
+fn write_metadata(
+    upsert: &mut FileUpsert<'_>,
+    path: &Path,
+    metadata: &fs::Metadata,
+    indexed_at: i64,
+    summary: &mut IndexSummary,
+) -> Result<()> {
+    let kind = classify(path, metadata);
+    let mut record = FileRecord::new(path.to_string_lossy().to_string(), kind, indexed_at);
+    record.size = if metadata.is_file() {
+        Some(metadata.len() as i64)
+    } else {
+        None
+    };
+    record.mtime = Some(metadata.mtime());
+    record.ctime = Some(metadata.ctime());
+    record.dev = Some(metadata.dev() as i64);
+    record.inode = Some(metadata.ino() as i64);
+    if upsert.upsert(&record)? {
+        summary.rows_written += 1;
+    } else {
+        summary.unchanged += 1;
+    }
+    summary.indexed += 1;
+
+    Ok(())
+}
+
+fn write_leaf(
+    db: &Database,
+    upsert: &mut FileUpsert<'_>,
+    path: &Path,
+    metadata: &fs::Metadata,
+    indexed_at: i64,
+    summary: &mut IndexSummary,
+) -> Result<()> {
+    let path_text = path.to_string_lossy();
+    if matches!(
+        db.kind_for_path(&path_text)?,
+        Some(FileKind::Directory | FileKind::App)
+    ) {
+        db.delete_path_prefix(&path_text)?;
+    }
+    write_metadata(upsert, path, metadata, indexed_at, summary)?;
+    summary.deleted += db.delete_nfc_aliases_for_path(&path_text)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const LEAF_BATCH_SIZE: usize = 128;
+
+/// Only independent, existing leaves after watch's path folding. A directory
+/// or removal needs the ordinary subtree path. Probe before taking the writer
+/// lock, and never publish a success for a partial or failed transaction.
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_leaf_batch(
+    db: &Database,
+    paths: &[String],
+    excludes: &[String],
+) -> Result<Option<IndexSummary>> {
+    if !(2..=LEAF_BATCH_SIZE).contains(&paths.len()) {
+        return Ok(None);
+    }
+    let matcher = ExcludeMatcher::new(excludes);
+    let mut leaves = Vec::with_capacity(paths.len());
+    for name in paths {
+        let path = Path::new(name);
+        if matcher.is_excluded(path) {
+            continue;
+        }
+        let Some(metadata) = refresh_metadata(path)? else {
+            return Ok(None);
+        };
+        if metadata.is_dir() {
+            return Ok(None);
+        }
+        leaves.push((path, metadata));
+    }
+    let mut summary = IndexSummary::default();
+    if !leaves.is_empty() {
+        db.begin()?;
+        let result = (|| {
+            // Each leaf can contribute at most one seen ID, even with sparse IDs.
+            let mut upsert = db.prepare_scanner_upsert(leaves.len())?;
+            let indexed_at = now_index_generation();
+            for (path, metadata) in leaves {
+                write_leaf(db, &mut upsert, path, &metadata, indexed_at, &mut summary)?;
+            }
+            Ok(())
+        })();
+        finish_write(db, result)?;
+    }
+    Ok(Some(summary))
+}
+
 fn refresh_path_with_budget(
     db: &Database,
     path: &Path,
@@ -90,52 +245,28 @@ fn refresh_path_with_budget(
     if matcher.is_excluded(path) {
         return Ok(summary);
     }
-    // Permission and transient I/O errors are not evidence of deletion.
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => Some(metadata),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            None
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let metadata = refresh_metadata(path)?;
     db.begin()?;
     let mut fallback = false;
     let result = (|| {
-        let path_text = path.to_string_lossy().to_string();
+        let Some(metadata) = metadata else {
+            // Coalesced subtree events may arrive after the parent row vanished.
+            return db.delete_path_prefix(&path.to_string_lossy());
+        };
         let indexed_at = now_index_generation();
-        let previous_kind = db.kind_for_path(&path_text)?;
-        if let Some(metadata) = metadata {
-            let kind = classify(path, &metadata);
-            let should_cleanup_children = metadata.is_dir() && kind != FileKind::Symlink;
-            if matches!(previous_kind, Some(FileKind::Directory | FileKind::App))
-                && !should_cleanup_children
-            {
-                db.delete_path_prefix(&path_text)?;
+        let mut upsert = prepare_refresh_upsert(db, exact_pages)?;
+        if !metadata.is_dir() {
+            return write_leaf(db, &mut upsert, path, &metadata, indexed_at, &mut summary);
+        }
+        scan_path(&mut upsert, path, &matcher, indexed_at, &mut summary)?;
+        fallback =
+            exact_pages.is_some() && (upsert.seen_limit_exceeded() || !summary.warnings.is_empty());
+        if !fallback {
+            if let Some(seen) = upsert.into_seen_ids() {
+                summary.deleted += db.delete_unseen_under_roots(&[path.to_path_buf()], &seen)?;
+            } else {
+                cleanup_stale_if_complete(db, &[path.to_path_buf()], indexed_at, &mut summary)?;
             }
-            let mut upsert = prepare_refresh_upsert(db, exact_pages)?;
-            scan_path(&mut upsert, path, &matcher, indexed_at, &mut summary)?;
-            fallback = exact_pages.is_some()
-                && (upsert.seen_limit_exceeded() || !summary.warnings.is_empty());
-            let seen = upsert.into_seen_ids();
-            if should_cleanup_children && !fallback {
-                if let Some(seen) = seen {
-                    summary.deleted +=
-                        db.delete_unseen_under_roots(&[path.to_path_buf()], &seen)?;
-                } else {
-                    cleanup_stale_if_complete(db, &[path.to_path_buf()], indexed_at, &mut summary)?;
-                }
-            } else if !should_cleanup_children && !fallback && !path_text.is_ascii() {
-                summary.deleted += db.delete_nfc_aliases_for_path(&path_text)?;
-            }
-        } else {
-            // NotFound/NotADirectory proves this entire namespace is absent.
-            // Coalesced subtree events may arrive after its parent row vanished.
-            db.delete_path_prefix(&path_text)?;
         }
         Ok(())
     })();
@@ -280,25 +411,8 @@ fn scan_path_inner(
         }
     };
 
-    let kind = classify(path, &metadata);
-    let mut record = FileRecord::new(path.to_string_lossy().to_string(), kind.clone(), indexed_at);
-    record.size = if metadata.is_file() {
-        Some(metadata.len() as i64)
-    } else {
-        None
-    };
-    record.mtime = Some(metadata.mtime());
-    record.ctime = Some(metadata.ctime());
-    record.dev = Some(metadata.dev() as i64);
-    record.inode = Some(metadata.ino() as i64);
-    if upsert.upsert(&record)? {
-        summary.rows_written += 1;
-    } else {
-        summary.unchanged += 1;
-    }
-    summary.indexed += 1;
-
-    if metadata.is_dir() && kind != FileKind::Symlink {
+    write_metadata(upsert, path, &metadata, indexed_at, summary)?;
+    if metadata.is_dir() {
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(err) => {
@@ -379,16 +493,14 @@ pub(crate) struct ExcludeMatcher {
     // Group suffixes by their first component. The callback and scanner can
     // reject a path without allocating a Vec for every filesystem event.
     patterns: std::collections::HashMap<String, Vec<Vec<String>>>,
-    has_non_ascii_patterns: bool,
+    working_dir: std::sync::OnceLock<Option<PathBuf>>,
 }
 
 impl ExcludeMatcher {
     pub(crate) fn new(excludes: &[String]) -> Self {
         let mut patterns = std::collections::HashMap::<String, Vec<Vec<String>>>::new();
-        let mut has_non_ascii_patterns = false;
         for pattern in excludes {
             let normalized = crate::unicode::normalize_nfc(pattern.trim());
-            has_non_ascii_patterns |= !normalized.is_ascii();
             let mut parts = normalized.split('/').filter(|part| !part.is_empty());
             if let Some(first) = parts.next() {
                 let suffix = parts.map(str::to_string).collect::<Vec<_>>();
@@ -400,31 +512,33 @@ impl ExcludeMatcher {
         }
         Self {
             patterns,
-            has_non_ascii_patterns,
+            working_dir: Default::default(),
         }
     }
 
     pub(crate) fn is_excluded(&self, path: &Path) -> bool {
+        // Keep relative paths in the index, but compare them with absolute
+        // controls as well. Resolve the working directory once per scan.
+        self.matches_components(path)
+            || (path.is_relative()
+                && self
+                    .working_dir
+                    .get_or_init(|| std::env::current_dir().ok())
+                    .as_ref()
+                    .is_some_and(|cwd| self.matches_components(&cwd.join(path))))
+    }
+
+    fn matches_components(&self, path: &Path) -> bool {
         let mut components = path.components().filter_map(component_text);
         while let Some(first) = components.next() {
-            let first_key = if self.has_non_ascii_patterns && !first.is_ascii() {
-                crate::unicode::normalize_nfc(first.as_ref())
-            } else {
-                std::borrow::Cow::Borrowed(first.as_ref())
-            };
+            // Non-ASCII names can normalize to ASCII rules (e.g. K -> K).
+            let first_key = crate::unicode::normalize_nfc(first.as_ref());
             if let Some(suffixes) = self.patterns.get(first_key.as_ref()) {
                 for suffix in suffixes {
                     let mut tail = components.clone();
                     if suffix.iter().all(|expected| {
-                        tail.next().is_some_and(|value| {
-                            if value.as_ref() == expected {
-                                true
-                            } else if self.has_non_ascii_patterns && !value.is_ascii() {
-                                crate::unicode::normalize_nfc(value.as_ref()).as_ref() == expected
-                            } else {
-                                false
-                            }
-                        })
+                        tail.next()
+                            .is_some_and(|value| crate::unicode::paths_nfc_eq(&value, expected))
                     }) {
                         return true;
                     }
@@ -486,6 +600,135 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn rebuild_failure_keeps_rows_configuration_revision_and_checkpoint() {
+        let temp = unique_temp_dir("macevery-rebuild-atomic");
+        let old = temp.join("old");
+        let root = temp.join("new");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(old.join("keep"), b"keep").unwrap();
+        fs::write(root.join("new.txt"), b"new").unwrap();
+        let db = Database::open(temp.join("index.sqlite")).unwrap();
+        let mut request = IndexRequest {
+            roots: vec![old],
+            excludes: vec!["old-ignore".into()],
+            rebuild: true,
+        };
+        index_paths(&db, &request).unwrap();
+        db.set_meta("watch_last_event_id", "23").unwrap();
+        db.set_meta("last_indexed_at", "42").unwrap();
+        let state = || {
+            (
+                db.all_records().unwrap(),
+                db.roots_and_excludes().unwrap(),
+                db.content_stamp().unwrap(),
+                db.get_meta("watch_last_event_id").unwrap(),
+                db.get_meta("last_indexed_at").unwrap(),
+            )
+        };
+        let before = state();
+        request.roots = vec![root];
+        request.excludes = vec!["new-ignore".into()];
+        let conn = crate::sqlite::Connection::open_existing(db.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_file BEFORE INSERT ON files
+            WHEN NEW.basename='new.txt' BEGIN SELECT RAISE(ABORT,'simulated write error'); END;",
+        )
+        .unwrap();
+        assert!(index_paths(&db, &request).is_err());
+        assert_eq!(before, state());
+        conn.execute_batch("DROP TRIGGER reject_file;").unwrap();
+        request.roots.push(temp.join("unmounted"));
+        assert!(index_paths(&db, &request).is_err());
+        assert_eq!(before, state());
+        request.roots.pop();
+        let lower = crate::watch::current_event_id();
+        assert_eq!(index_paths(&db, &request).unwrap().indexed, 2);
+        let upper = crate::watch::current_event_id();
+        let replay = db
+            .get_meta("watch_last_event_id")
+            .unwrap()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((lower..=upper).contains(&replay));
+        assert!(db
+            .all_records()
+            .unwrap()
+            .iter()
+            .all(|r| r.basename != "keep"));
+        assert_eq!(db.roots_and_excludes().unwrap().1, request.excludes);
+        request.roots.clear();
+        assert!(index_paths(&db, &request).is_err());
+        drop(conn);
+        drop(db);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn incomplete_rebuild_requests_startup_recovery_and_excludes_controls_only() {
+        let temp = unique_temp_dir("macevery-rebuild-partial");
+        let deep = (0..=super::MAX_SCAN_DEPTH).fold(temp.clone(), |p, _| p.join("d"));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(temp.join("visible"), b"1").unwrap();
+        fs::write(temp.join("macevery-watch-trigger.jsonl"), b"log").unwrap();
+        let db = Database::open(temp.join("index.sqlite")).unwrap();
+        db.set_meta("watch_last_event_id", "456").unwrap();
+        let request = IndexRequest {
+            roots: vec![temp.clone()],
+            excludes: vec![],
+            rebuild: true,
+        };
+        let summary = index_paths(&db, &request).unwrap();
+        assert!(!summary.warnings.is_empty());
+        assert_eq!(summary.retry_paths, [deep]);
+        assert_eq!(
+            db.get_meta("watch_last_event_id").unwrap().as_deref(),
+            Some("0")
+        );
+        let names = db
+            .all_records()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.basename)
+            .collect::<Vec<_>>();
+        assert!(names.iter().any(|name| name == "visible"));
+        assert!(!names
+            .iter()
+            .any(|name| name.starts_with("index.sqlite") || name.ends_with(".jsonl")));
+        assert!(db.roots_and_excludes().unwrap().1.is_empty());
+        drop(db);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn ascii_excludes_and_single_refresh_include_canonical_spellings() {
+        for excludes in [vec!["K".to_string()], vec!["K".to_string(), "其他".into()]] {
+            assert!(should_exclude(Path::new("/tmp/K/file"), &excludes));
+            assert!(!should_exclude(Path::new("/tmp/k/file"), &excludes));
+        }
+        assert!(should_exclude(
+            Path::new("/tmp/one/K/file"),
+            &["one/K".into()]
+        ));
+        let temp = unique_temp_dir("macevery-ascii-alias");
+        fs::create_dir_all(&temp).unwrap();
+        fs::write(temp.join("K"), b"data").unwrap();
+        let db = Database::open(temp.join("index.sqlite")).unwrap();
+        db.upsert_file(&crate::model::FileRecord::new(
+            temp.join("K").to_string_lossy().into_owned(),
+            FileKind::File,
+            1,
+        ))
+        .unwrap();
+        let summary = refresh_path(&db, &temp.join("K"), &[]).unwrap();
+        assert_eq!(summary.deleted, 1);
+        assert_eq!(db.all_records().unwrap().len(), 1);
+        drop(db);
+        fs::remove_dir_all(temp).unwrap();
+    }
 
     #[test]
     fn compiled_excludes_preserve_component_window_semantics() {

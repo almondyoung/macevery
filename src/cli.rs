@@ -1,4 +1,4 @@
-use crate::config::{default_db_path, default_excludes, expand_tilde};
+use crate::config::{default_db_path, default_excludes, expand_tilde, runtime_excludes};
 use crate::db::Database;
 use crate::error::{MacEveryError, Result};
 use crate::macos;
@@ -9,7 +9,7 @@ use crate::server;
 use crate::server::BackendPreference;
 use crate::watch;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn run<I>(args: I) -> Result<()>
 where
@@ -47,13 +47,15 @@ where
 
 fn cmd_index(args: Vec<String>) -> Result<()> {
     let mut rebuild = false;
-    let mut excludes = default_excludes();
+    let mut replace_excludes = false;
+    let mut excludes = Vec::new();
     let mut roots = Vec::new();
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--rebuild" => rebuild = true,
+            "--replace-excludes" => replace_excludes = true,
             "--exclude" => {
                 let Some(pattern) = iter.next() else {
                     return Err(MacEveryError::Cli(
@@ -82,6 +84,10 @@ fn cmd_index(args: Vec<String>) -> Result<()> {
         ));
     }
 
+    // CLI patterns extend defaults unless the caller supplied a complete list.
+    if !replace_excludes {
+        excludes = default_excludes().into_iter().chain(excludes).collect();
+    }
     let db = Database::open(default_db_path())?;
     let summary = index_paths(
         &db,
@@ -91,7 +97,12 @@ fn cmd_index(args: Vec<String>) -> Result<()> {
             rebuild,
         },
     )?;
-    println!("indexed {} entries", summary.indexed);
+    let note = if summary.warnings.is_empty() {
+        ""
+    } else {
+        " (incomplete)"
+    };
+    println!("indexed {} entries{note}", summary.indexed);
     if summary.deleted > 0 {
         println!("removed {} stale entries", summary.deleted);
     }
@@ -141,7 +152,7 @@ fn cmd_status(args: Vec<String>) -> Result<()> {
     let db = Database::open(default_db_path())?;
     let stats = db.stats()?;
     if json {
-        print_status_json(&stats);
+        print_status_json(&stats, args.iter().any(|arg| arg == "--with-defaults"));
     } else {
         println!("database: {}", stats.db_path);
         println!("files: {}", stats.files);
@@ -169,9 +180,10 @@ fn cmd_status(args: Vec<String>) -> Result<()> {
 }
 
 fn cmd_bootstrap(args: Vec<String>) -> Result<()> {
-    match args.as_slice() {
+    let with_defaults = match args.as_slice() {
         [option] if option == "-h" || option == "--help" => return usage(),
-        [option] if option == "--json" => {}
+        [option] if option == "--json" => false,
+        [json, extra] if json == "--json" && extra == "--with-defaults" => true,
         [] => return Err(MacEveryError::Cli("bootstrap requires --json".to_string())),
         _ => {
             return Err(MacEveryError::Cli(format!(
@@ -179,18 +191,30 @@ fn cmd_bootstrap(args: Vec<String>) -> Result<()> {
                 args.join(" ")
             )))
         }
-    }
+    };
     let db = Database::open(default_db_path())?;
-    print_bootstrap_json(&db.bootstrap_status()?);
+    print_bootstrap_json(&db.bootstrap_status()?, with_defaults);
     Ok(())
 }
 
 fn cmd_clean(args: Vec<String>) -> Result<()> {
-    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+    if matches!(args.as_slice(), [option] if option == "-h" || option == "--help") {
         print!("{}", usage_text());
         return Ok(());
     }
+    if !args.is_empty() {
+        return Err(MacEveryError::Cli("clean takes no arguments".into()));
+    }
     let path = default_db_path();
+    if path.try_exists()? {
+        // This is a preflight check, so the app must stay stopped until clean
+        // finishes. Never unlink the files of an active WAL writer.
+        crate::sqlite::Connection::check_exclusive_access(&path).map_err(|error| {
+            MacEveryError::Cli(format!(
+                "clean needs exclusive access. Stop MacEvery and its services first ({error})"
+            ))
+        })?;
+    }
     let wal = sidecar_path(&path, "wal");
     let shm = sidecar_path(&path, "shm");
     for path in [path, wal, shm] {
@@ -459,9 +483,24 @@ fn print_search_json(results: &[SearchResult]) {
     println!("]");
 }
 
-fn print_status_json(stats: &IndexStats) {
+// Keep the original JSON contracts unchanged unless an editor needs the policy.
+fn exclude_policy_json(db_path: &str, requested: bool) -> String {
+    if !requested {
+        return String::new();
+    }
+    let protected = runtime_excludes(Vec::new(), Path::new(db_path));
+    let mut defaults = default_excludes();
+    defaults.retain(|rule| !protected.contains(rule));
+    format!(
+        ",\"default_excludes\":{},\"protected_excludes\":{}",
+        json_string_array(&defaults),
+        json_string_array(&protected)
+    )
+}
+
+fn print_status_json(stats: &IndexStats, with_defaults: bool) {
     println!(
-        "{{\"db_path\":\"{}\",\"files\":{},\"dirs\":{},\"apps\":{},\"symlinks\":{},\"others\":{},\"last_indexed_at\":{},\"roots\":{},\"excludes\":{}}}",
+        "{{\"db_path\":\"{}\",\"files\":{},\"dirs\":{},\"apps\":{},\"symlinks\":{},\"others\":{},\"last_indexed_at\":{},\"roots\":{},\"excludes\":{}{}}}",
         json_escape(&stats.db_path),
         stats.files,
         stats.dirs,
@@ -470,18 +509,20 @@ fn print_status_json(stats: &IndexStats) {
         stats.others,
         json_i64(stats.last_indexed_at),
         json_string_array(&stats.roots),
-        json_string_array(&stats.excludes)
+        json_string_array(&stats.excludes),
+        exclude_policy_json(&stats.db_path, with_defaults)
     );
 }
 
-fn print_bootstrap_json(status: &BootstrapStatus) {
+fn print_bootstrap_json(status: &BootstrapStatus, with_defaults: bool) {
     println!(
-        "{{\"db_path\":\"{}\",\"has_records\":{},\"roots\":{},\"excludes\":{},\"last_indexed_at\":{}}}",
+        "{{\"db_path\":\"{}\",\"has_records\":{},\"roots\":{},\"excludes\":{},\"last_indexed_at\":{}{}}}",
         json_escape(&status.db_path),
         status.has_records,
         json_string_array(&status.roots),
         json_string_array(&status.excludes),
-        json_i64(status.last_indexed_at)
+        json_i64(status.last_indexed_at),
+        exclude_policy_json(&status.db_path, with_defaults)
     );
 }
 
@@ -528,13 +569,13 @@ fn usage() -> Result<()> {
 fn usage_text() -> &'static str {
     "MacEvery - Everything-like macOS filename/path search\n\n\
 Usage:\n\
-  macevery index [--rebuild] [--exclude PATTERN...] PATHS...\n\
+  macevery index [--rebuild] [--replace-excludes] [--exclude PATTERN...] PATHS...\n\
   macevery search QUERY [--limit N] [--json] [--ext EXT] [--kind file|dir|symlink|app] [--path] [--fuzzy]\n\
   macevery search \"ext:pdf|docx !path:Library part:Downloads mtime:7d invoice\"\n\
   macevery open QUERY\n\
   macevery reveal QUERY\n\
-  macevery status [--json]\n\
-  macevery bootstrap --json\n\
+  macevery status [--json [--with-defaults]]\n\
+  macevery bootstrap --json [--with-defaults]\n\
   macevery optimize --output NEW_DB_PATH [--json]  (compact copy; source unchanged)\n\
   macevery clean\n\
   macevery watch\n\

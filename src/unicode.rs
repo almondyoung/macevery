@@ -91,6 +91,13 @@ pub fn fold_for_search(input: &str) -> Cow<'_, str> {
     }
 }
 
+/// Only these ASCII bytes have canonical non-ASCII aliases in the bundled
+/// tables. Keep direct binary index lookups for all other ASCII paths.
+pub(crate) fn may_have_nfc_alias(path: &str) -> bool {
+    path.bytes()
+        .any(|b| !b.is_ascii() || matches!(b, b'K' | b';' | b'`'))
+}
+
 /// Check exact path equality modulo Unicode NFC/NFD normalization (case-sensitive).
 pub fn paths_nfc_eq(left: &str, right: &str) -> bool {
     if left == right {
@@ -249,6 +256,19 @@ mod tests {
         let mixed = "/Users/Alice/Report.PDF";
         assert!(matches!(normalize_nfc(mixed), Cow::Borrowed(s) if s == mixed));
         assert_eq!(fold_for_search(mixed).as_ref(), "/users/alice/report.pdf");
+    }
+
+    #[test]
+    fn ascii_alias_fast_path_covers_the_bundled_decompositions() {
+        assert!(!may_have_nfc_alias("/Users/alice/kit/filename.txt"));
+        for &(cp, _, _) in CANONICAL_DECOMP {
+            let source = char::from_u32(cp).unwrap().to_string();
+            let normalized = normalize_nfc(&source);
+            assert!(
+                may_have_nfc_alias(&normalized),
+                "{source:?} -> {normalized:?}"
+            );
+        }
     }
 
     #[test]

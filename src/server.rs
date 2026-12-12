@@ -23,10 +23,10 @@ const ESTIMATED_RECORD_BYTES: u64 = 900;
 const ESTIMATED_COMPACT_RECORD_BYTES: u64 = 420;
 const DEFAULT_MAX_ACTIVE_REQUESTS: usize = 64;
 const DEFAULT_MAX_ACTIVE_SEARCHES: usize = 2;
-const MAX_INCREMENTAL_EVENTS: usize = 4096;
-const MAX_INCREMENTAL_IDS: usize = 4096;
+const MAX_INCREMENTAL_EVENTS: usize = crate::db::FILE_CHANGE_RETENTION as usize;
+const MAX_INCREMENTAL_IDS: usize = 8192;
 const SNAPSHOT_DIFF_LIMITS: SnapshotDiffLimits = SnapshotDiffLimits {
-    max_changes: MAX_INCREMENTAL_IDS,
+    max_changes: crate::db::MAX_FILE_CHANGE_BATCH,
     max_payload_bytes: crate::db::FILE_CHANGE_MAX_PAYLOAD_BYTES,
     max_scan_rows: 10_000_000,
     max_duration: Duration::from_secs(6),
@@ -250,25 +250,11 @@ fn with_read_snapshot<T>(
     db: &Database,
     read: impl FnOnce(&ContentStamp) -> Result<T>,
 ) -> Result<(ContentStamp, T)> {
-    db.begin_read()?;
-    let result = (|| {
+    db.with_read_snapshot(|| {
         let stamp = db.content_stamp()?;
         let value = read(&stamp)?;
         Ok((stamp, value))
-    })();
-    match result {
-        Ok(value) => {
-            if let Err(error) = db.commit() {
-                let _ = db.rollback();
-                return Err(error);
-            }
-            Ok(value)
-        }
-        Err(error) => {
-            let _ = db.rollback();
-            Err(error)
-        }
-    }
+    })
 }
 
 impl ServiceState {
@@ -318,6 +304,7 @@ impl ServiceState {
             Err(MacEveryError::Sqlite(ref message))
                 if message.contains("no such table: macevery_content_state")
         ) || !db.has_change_journal()?
+            || !db.search_keys_ready()?
         {
             // An older database may have been atomically installed after startup,
             // or may predate the bounded change journal. Install once without
@@ -327,29 +314,17 @@ impl ServiceState {
             db = Database::open_read_only(self.db_path.clone())?;
         }
         let (stamp, (selected, index, records_total)) = with_read_snapshot(&db, |_| {
-            let selected = if self.requested_backend == BackendPreference::Auto {
-                let stats = db.stats()?;
-                select_backend(
-                    BackendPreference::Auto,
-                    stats.files + stats.dirs + stats.symlinks + stats.apps + stats.others,
-                )
-            } else {
-                self.requested_backend
+            let count = match self.requested_backend {
+                BackendPreference::Auto | BackendPreference::Sqlite => db.record_count()?,
+                _ => 0,
             };
-            if matches!(
-                selected,
-                BackendPreference::Memory | BackendPreference::Compact
-            ) {
+            let selected = select_backend(self.requested_backend, count);
+            if selected == BackendPreference::Sqlite {
+                Ok((selected, None, count))
+            } else {
                 let index = CompactIndex::load(&db)?;
                 let records_total = index.len() as i64;
                 Ok((selected, Some(index), records_total))
-            } else {
-                let stats = db.stats()?;
-                Ok((
-                    selected,
-                    None,
-                    (stats.files + stats.dirs + stats.symlinks + stats.apps + stats.others),
-                ))
             }
         })?;
         let backend = match index {
@@ -526,16 +501,47 @@ impl ServiceState {
         if current.database_id != base.database_id || current.file_identity != base.file_identity {
             return self.full_reload("fallback_full", Some("database_replaced"));
         }
-        if !matches!(self.backend, Backend::Packed(_)) {
-            return self.full_reload("fallback_full", Some("backend_not_packed"));
-        }
         self.incremental_attempts = self.incremental_attempts.saturating_add(1);
+        if let Backend::Sqlite(database) = &self.backend {
+            // Search reads live SQLite rows. Only the cached count and stamp
+            // need to advance when every intervening event preserves the count.
+            let proof = lock_database(database).and_then(|db| {
+                with_read_snapshot(&db, |target| db.updated_ids_since(&base, target))
+            });
+            return match proof {
+                Ok((target, Some(ids)))
+                    if select_backend(self.requested_backend, self.records_total)
+                        == BackendPreference::Sqlite =>
+                {
+                    self.publish_memory("incremental_before");
+                    self.finish_incremental(target, ids, "sqlite_updates");
+                    Ok(())
+                }
+                Ok(_) => self.full_reload("fallback_full", Some("backend_not_packed")),
+                Err(error) => self.incremental_read_failed(error),
+            };
+        }
         let mut refresh_method = "incremental";
         let delta: Result<FileChangeRead> = (|| {
             let db = Database::open_read_only(self.db_path.clone())?;
             let (_, delta) = with_read_snapshot(&db, |target| {
-                let delta =
-                    db.file_changes_since(&base, MAX_INCREMENTAL_EVENTS, MAX_INCREMENTAL_IDS)?;
+                if !db.search_keys_ready()? {
+                    return Ok(FileChangeRead::Fallback {
+                        reason: "migration_required",
+                    });
+                }
+                let delta = db.read_file_changes(
+                    &base,
+                    MAX_INCREMENTAL_EVENTS,
+                    MAX_INCREMENTAL_IDS,
+                    crate::db::FILE_CHANGE_MAX_PAYLOAD_BYTES,
+                    Some(std::time::Instant::now() + Duration::from_secs(1)),
+                )?;
+                if target.revision.saturating_sub(base.revision)
+                    > crate::db::MAX_FILE_CHANGE_BATCH as i64
+                {
+                    refresh_method = "journal_catchup";
+                }
                 if matches!(
                     delta,
                     FileChangeRead::Fallback {
@@ -567,15 +573,36 @@ impl ServiceState {
             Ok(FileChangeRead::Available { target, changes }) => {
                 self.apply_delta_with_method(target, changes, refresh_method)
             }
-            Err(error) => {
-                // No packed mutation occurred. Keep the old snapshot labelled
-                // stale; callers receive 503 until a refresh succeeds.
-                self.last_refresh_method = "incremental_failed";
-                self.last_refresh_error = Some(error.to_string());
-                self.publish_memory("incremental_read_failed");
-                Err(error)
-            }
+            Err(error) => self.incremental_read_failed(error),
         }
+    }
+
+    fn incremental_read_failed(&mut self, error: MacEveryError) -> Result<()> {
+        // The last snapshot stays labelled stale. Callers retry after a 503.
+        self.last_refresh_method = "incremental_failed";
+        self.last_refresh_error = Some(error.to_string());
+        self.publish_memory("incremental_read_failed");
+        Err(error)
+    }
+
+    fn finish_incremental(
+        &mut self,
+        target: ContentStamp,
+        change_ids: usize,
+        method: &'static str,
+    ) {
+        self.loaded_stamp = Some(target);
+        self.refreshed_at = now_epoch();
+        self.incremental_applies = self.incremental_applies.saturating_add(1);
+        self.incremental_change_ids = self
+            .incremental_change_ids
+            .saturating_add(change_ids as u64);
+        self.last_incremental_change_ids = change_ids;
+        self.last_refresh_method = method;
+        self.last_fallback_reason = None;
+        self.last_load_error = None;
+        self.last_refresh_error = None;
+        self.publish_memory("incremental_after");
     }
 
     #[cfg(test)]
@@ -623,22 +650,11 @@ impl ServiceState {
                 }
                 // The read transaction has committed and every mutation
                 // succeeded before the snapshot stamp becomes visible.
-                self.loaded_stamp = Some(target);
                 self.records_total = records_total;
                 self.selected_backend = selected;
                 self.estimated_memory_bytes =
                     estimate_backend_memory_bytes(selected, records_total);
-                self.refreshed_at = now_epoch();
-                self.incremental_applies = self.incremental_applies.saturating_add(1);
-                self.incremental_change_ids = self
-                    .incremental_change_ids
-                    .saturating_add(change_ids as u64);
-                self.last_incremental_change_ids = change_ids;
-                self.last_refresh_method = method;
-                self.last_fallback_reason = None;
-                self.last_load_error = None;
-                self.last_refresh_error = None;
-                self.publish_memory("incremental_after");
+                self.finish_incremental(target, change_ids, method);
                 Ok(())
             }
             Err(error) => {
@@ -659,9 +675,7 @@ impl ServiceState {
         match &self.backend {
             Backend::Packed(index) => Ok(index.search(options)),
             Backend::Sqlite(database) => {
-                let db = database.lock().map_err(|_| {
-                    MacEveryError::Sqlite("search database lock poisoned".to_string())
-                })?;
+                let db = lock_database(database)?;
                 search::search(&db, options)
             }
             Backend::Unavailable => Err(MacEveryError::Cli(
@@ -859,6 +873,12 @@ fn handle_stream(
             "not found\n",
         ),
     }
+}
+
+fn lock_database(database: &Mutex<Database>) -> Result<std::sync::MutexGuard<'_, Database>> {
+    database
+        .lock()
+        .map_err(|_| MacEveryError::Sqlite("search database lock poisoned".to_string()))
 }
 
 fn select_backend(requested: BackendPreference, records_total: i64) -> BackendPreference {
@@ -1522,7 +1542,7 @@ mod tests {
     #[test]
     fn journal_unique_id_cap_and_nonmonotonic_new_ids_fall_back_safely() {
         let (directory, path) = test_database("id-limit");
-        seed_records(&path, 2050);
+        seed_records(&path, MAX_INCREMENTAL_IDS / 2 + 1);
         let mut state = ServiceState::load(path.clone(), BackendPreference::Memory).unwrap();
         let writer = crate::sqlite::Connection::open(&path).unwrap();
         writer
@@ -1769,6 +1789,172 @@ mod tests {
         assert_eq!(loaded.load_attempts, 3);
         assert!(loaded.last_load_error.is_none());
         drop(loaded);
+        drop(state);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replacement_with_journal_migrates_unicode_before_publishing() {
+        for preference in [BackendPreference::Memory, BackendPreference::Sqlite] {
+            let (directory, path) = test_database("unicode-swap");
+            let mut state = ServiceState::load(path.clone(), preference).unwrap();
+            let other = directory.join("unmigrated.sqlite");
+            let db = Database::open(other.clone()).unwrap();
+            let original = "/fixture/Cafe\u{301}.txt";
+            let mut old = crate::model::FileRecord::new(original.into(), FileKind::File, 2);
+            old.path_lower = old.path.to_lowercase();
+            old.basename_lower = old.basename.to_lowercase();
+            db.upsert_file(&old).unwrap();
+            db.set_meta("schema_unicode_nfc_backfilled_v1", "0")
+                .unwrap();
+            assert!(db.has_change_journal().unwrap());
+            drop(db);
+            std::fs::rename(other, &path).unwrap();
+            state.reload_if_changed().unwrap();
+            let hits = state.search(&query("Café")).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].record.path, original);
+            assert_eq!(hits[0].record.basename_lower, "café.txt");
+            assert!(!state.needs_reload().unwrap());
+            assert_matches_full_snapshot(&state, &path);
+            drop(state);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn sqlite_reuses_only_proven_totals_and_recovers_after_gaps() {
+        let (directory, path) = test_database("sqlite-refresh");
+        let mut state = ServiceState::load(path.clone(), BackendPreference::Sqlite).unwrap();
+        let writer = crate::sqlite::Connection::open_existing(&path).unwrap();
+        let mut loads = state.successful_loads;
+        for (sql, reuse) in [
+            ("UPDATE files SET size=1; UPDATE files SET size=2;", true),
+            ("INSERT INTO files(path,basename,basename_lower,kind,indexed_at)
+              VALUES('/fixture/beta','beta','beta','file',1);", false),
+            ("UPDATE files SET id=3 WHERE id=2;", false),
+            ("UPDATE OR REPLACE files SET path='/fixture/alpha.txt' WHERE id=3;", false),
+            ("UPDATE files SET size=20; UPDATE files SET size=21;
+              DELETE FROM macevery_file_changes WHERE revision=(SELECT revision-1 FROM macevery_content_state);", false),
+            ("UPDATE files SET size=30;", true),
+            ("DELETE FROM files;", false),
+        ] {
+            writer.execute_batch(sql).unwrap();
+            state.reload_if_changed().unwrap();
+            if reuse {
+                assert_eq!(state.last_refresh_method, "sqlite_updates");
+                assert_eq!(state.last_incremental_change_ids, 1);
+            } else {
+                loads += 1;
+            }
+            assert_eq!(state.successful_loads, loads, "{sql}");
+            assert!(!state.needs_reload().unwrap());
+            assert_matches_full_snapshot(&state, &path);
+        }
+        assert_eq!(state.incremental_applies, 2);
+        drop(writer);
+        drop(state);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn retained_journal_deduplicates_before_one_publish_and_respects_deadline() {
+        let (directory, path) = test_database("repeated-updates");
+        let mut state = ServiceState::load(path.clone(), BackendPreference::Memory).unwrap();
+        let writer = crate::sqlite::Connection::open_existing(&path).unwrap();
+        let reader = Database::open_read_only(path.clone()).unwrap();
+        writer
+            .execute_batch(&format!(
+                "BEGIN;{}COMMIT;",
+                "UPDATE files SET size=COALESCE(size,0)+1;".repeat(MAX_INCREMENTAL_EVENTS)
+            ))
+            .unwrap();
+        let base = state.loaded_stamp.as_ref().unwrap();
+        let (pinned, delta) = with_read_snapshot(&reader, |_| {
+            assert!(matches!(
+                reader.file_changes_since(base, usize::MAX, usize::MAX)?,
+                FileChangeRead::Fallback {
+                    reason: "event_limit"
+                }
+            ));
+            assert!(matches!(
+                reader.read_file_changes(
+                    base,
+                    MAX_INCREMENTAL_EVENTS,
+                    MAX_INCREMENTAL_IDS,
+                    usize::MAX,
+                    Some(std::time::Instant::now())
+                )?,
+                FileChangeRead::Fallback {
+                    reason: "journal_time_limit"
+                }
+            ));
+            writer.execute_batch("UPDATE files SET size=90001;")?;
+            reader.read_file_changes(
+                base,
+                MAX_INCREMENTAL_EVENTS,
+                MAX_INCREMENTAL_IDS,
+                crate::db::FILE_CHANGE_MAX_PAYLOAD_BYTES,
+                None,
+            )
+        })
+        .unwrap();
+        let FileChangeRead::Available { target, changes } = delta else {
+            panic!("missing retained journal")
+        };
+        assert_eq!(target, pinned);
+        assert_eq!(changes.len(), 1);
+        assert_ne!(changes[0].record.as_ref().unwrap().size, Some(90001));
+        state
+            .apply_delta_with_method(target, changes, "journal_catchup")
+            .unwrap();
+        assert!(state.needs_reload().unwrap());
+        state.reload_if_changed().unwrap();
+        assert_eq!((state.successful_loads, state.incremental_applies), (1, 2));
+        assert_matches_full_snapshot(&state, &path);
+        drop(reader);
+        drop(writer);
+        drop(state);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn packed_crosses_4096_once_and_keeps_all_final_rows() {
+        let (directory, path) = test_database("journal-pages");
+        seed_records(&path, 4200);
+        let mut state = ServiceState::load(path.clone(), BackendPreference::Memory).unwrap();
+        let writer = crate::sqlite::Connection::open_existing(&path).unwrap();
+        for n in [4095, 4096, 4097, 4200] {
+            writer
+                .execute_batch(&format!(
+                    "UPDATE files SET size=COALESCE(size,0)+1 WHERE id<={n};"
+                ))
+                .unwrap();
+            let before = state.incremental_applies;
+            state.reload_if_changed().unwrap();
+            assert_eq!(state.successful_loads, 1, "{n}");
+            assert_eq!(
+                state.last_refresh_method,
+                if n > 4096 {
+                    "journal_catchup"
+                } else {
+                    "incremental"
+                }
+            );
+            assert_eq!(state.incremental_applies, before + 1);
+            assert_eq!(state.last_incremental_change_ids, n);
+            assert_matches_full_snapshot(&state, &path);
+            let db = Database::open_read_only(path.clone()).unwrap();
+            let all = SearchOptions {
+                limit: 5000,
+                ..query("*")
+            };
+            assert_eq!(
+                state.search(&all).unwrap(),
+                search::search_records(&db.all_records().unwrap(), &all)
+            );
+        }
+        drop(writer);
         drop(state);
         std::fs::remove_dir_all(directory).unwrap();
     }

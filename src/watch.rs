@@ -1,14 +1,28 @@
 use crate::error::{MacEveryError, Result};
 use std::path::PathBuf;
 
+pub(crate) const META_LAST_EVENT_ID: &str = "watch_last_event_id";
+
+pub(crate) fn current_event_id() -> u64 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        macos_impl::FSEventsGetCurrentEventId()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use super::*;
+    use crate::config::runtime_excludes;
     use crate::db::Database;
     use crate::process_lifetime;
     use crate::scanner::{
-        refresh_path, refresh_path_legacy, refresh_roots, refresh_roots_legacy, ExcludeMatcher,
-        IndexSummary,
+        refresh_leaf_batch, refresh_path, refresh_path_legacy, refresh_roots, refresh_roots_legacy,
+        ExcludeMatcher, IndexSummary, LEAF_BATCH_SIZE,
     };
     use std::collections::hash_map::RandomState;
     use std::collections::{BTreeMap, BTreeSet};
@@ -99,7 +113,7 @@ mod macos_impl {
         fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
-        fn FSEventsGetCurrentEventId() -> FSEventStreamEventId;
+        pub(super) fn FSEventsGetCurrentEventId() -> FSEventStreamEventId;
     }
 
     const UTF8_ENCODING: u32 = 0x0800_0100;
@@ -114,7 +128,6 @@ mod macos_impl {
     const FLAG_IDS_WRAPPED: FSEventStreamEventFlags = 0x0000_0008;
     const FLAG_HISTORY_DONE: FSEventStreamEventFlags = 0x0000_0010;
     const FLAG_ROOT_CHANGED: FSEventStreamEventFlags = 0x0000_0020;
-    const META_LAST_EVENT_ID: &str = "watch_last_event_id";
 
     // Counts describe raw records, not independent drops, scans or lost files.
     // IDs retain delivery order, including wrap; they are not numeric min/max.
@@ -225,15 +238,26 @@ mod macos_impl {
     struct EventFilter {
         db_path: PathBuf,
         db_dir: Option<PathBuf>,
+        shared_controls: BTreeSet<String>,
         excludes: ExcludeMatcher,
         counters: Arc<FilterCounters>,
     }
 
     impl EventFilter {
         fn new(db_path: &Path, excludes: &[String]) -> Self {
+            let db_dir = crate::config::private_db_dir(db_path).map(PathBuf::from);
+            let shared_controls = if db_dir.is_none() {
+                crate::config::db_control_paths(db_path)
+                    .into_iter()
+                    .map(|p| crate::unicode::normalize_nfc(&p).into_owned())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
             Self {
                 db_path: db_path.to_path_buf(),
-                db_dir: db_path.parent().map(PathBuf::from),
+                db_dir,
+                shared_controls,
                 excludes: ExcludeMatcher::new(excludes),
                 counters: Arc::new(FilterCounters::default()),
             }
@@ -244,7 +268,11 @@ mod macos_impl {
             // Our own WAL/diagnostic writes must not generate even a periodic
             // filter-summary write. Global signals still bypass this guard.
             if !global_recovery
-                && is_ignored_event_path(path, &self.db_path, self.db_dir.as_deref())
+                && (is_ignored_event_path(path, &self.db_path, self.db_dir.as_deref())
+                    || (self.db_dir.is_none()
+                        && self
+                            .shared_controls
+                            .contains(crate::unicode::normalize_nfc(path).as_ref())))
             {
                 return false;
             }
@@ -515,7 +543,7 @@ mod macos_impl {
                         && !root
                             .components()
                             .any(|part| matches!(part, std::path::Component::ParentDir))
-                        && path.starts_with(root)
+                        && crate::unicode::path_starts_with_nfc(path, root)
                 })
         };
         if !pending.paths.keys().all(|path| covered(Path::new(path)))
@@ -1154,7 +1182,7 @@ mod macos_impl {
         let roots = roots.into_iter().map(PathBuf::from).collect::<Vec<_>>();
         let excludes = runtime_excludes(excludes, &db_path);
 
-        let current_system_id = unsafe { FSEventsGetCurrentEventId() };
+        let current_system_id = current_event_id();
         let decision = resolve_since_when(stored_event_id, current_system_id);
         let mut initial = PendingWork::default();
         let mut diagnostics = TriggerLog::new(&db_path);
@@ -1448,26 +1476,24 @@ mod macos_impl {
                     );
                     false
                 } else if checkpoint_epoch_ready {
-                    let legacy_generation = pending.needs_legacy_generation();
-                    process_pending_logged(
-                        &mut pending,
-                        retry_due,
-                        |path| {
-                            if legacy_generation {
-                                refresh_path_legacy(&db, path, &excludes)
-                            } else {
-                                refresh_path(&db, path, &excludes)
-                            }
-                        },
-                        || {
-                            if legacy_generation {
-                                refresh_roots_legacy(&db, &roots, &excludes)
-                            } else {
-                                refresh_roots(&db, &roots, &excludes)
-                            }
-                        },
-                        Some(&mut diagnostics),
-                    );
+                    if pending.needs_legacy_generation() {
+                        process_pending_logged(
+                            &mut pending,
+                            retry_due,
+                            |path| refresh_path_legacy(&db, path, &excludes),
+                            || refresh_roots_legacy(&db, &roots, &excludes),
+                            Some(&mut diagnostics),
+                        );
+                    } else {
+                        process_pending_with_batch(
+                            &mut pending,
+                            retry_due,
+                            |path| refresh_path(&db, path, &excludes),
+                            || refresh_roots(&db, &roots, &excludes),
+                            Some(&mut diagnostics),
+                            Some((&db, &excludes)),
+                        );
+                    }
                     enforce_worker_plan_bound(&mut pending, &roots)
                         && persist_checkpoint_logged(&db, &mut pending, Some(&mut diagnostics))
                 } else {
@@ -1516,9 +1542,23 @@ mod macos_impl {
     fn process_pending_logged<F, R>(
         pending: &mut PendingWork,
         retry_due: bool,
+        refresh: F,
+        rescan: R,
+        diagnostics: Option<&mut TriggerLog>,
+    ) where
+        F: FnMut(&Path) -> Result<IndexSummary>,
+        R: FnMut() -> Result<IndexSummary>,
+    {
+        process_pending_with_batch(pending, retry_due, refresh, rescan, diagnostics, None);
+    }
+
+    fn process_pending_with_batch<F, R>(
+        pending: &mut PendingWork,
+        retry_due: bool,
         mut refresh: F,
         mut rescan: R,
         mut diagnostics: Option<&mut TriggerLog>,
+        batch: Option<(&Database, &[String])>,
     ) where
         F: FnMut(&Path) -> Result<IndexSummary>,
         R: FnMut() -> Result<IndexSummary>,
@@ -1607,68 +1647,115 @@ mod macos_impl {
         let mut indexed = 0_u64;
         let mut deleted = 0_u64;
         let total = paths.len();
-        for path in paths {
-            let started = Instant::now();
-            log_work(
-                &mut diagnostics,
-                "scan_start",
-                "subtree",
-                pending,
-                Some(Path::new(&path)),
-                LogInfo {
-                    retry_due: retrying,
-                    ..LogInfo::default()
-                },
-            );
-            let retry = match refresh(Path::new(&path)) {
-                Ok(summary) if summary.warnings.is_empty() => {
-                    log_work(
-                        &mut diagnostics,
-                        "scan_complete",
-                        "subtree",
-                        pending,
-                        Some(Path::new(&path)),
-                        LogInfo::scanned(&summary, started),
-                    );
-                    indexed += summary.indexed;
-                    deleted += summary.deleted;
-                    pending.retry_paths.retain(|old, _| {
-                        !crate::unicode::path_starts_with_nfc(Path::new(old), Path::new(&path))
-                    });
-                    false
+        for chunk in paths.chunks(LEAF_BATCH_SIZE) {
+            if let Some((db, excludes)) =
+                batch.filter(|_| chunk.len() > 1 && !pending.needs_legacy_generation())
+            {
+                let started = Instant::now();
+                match refresh_leaf_batch(db, chunk, excludes) {
+                    Ok(Some(summary)) => {
+                        log_work(
+                            &mut diagnostics,
+                            "scan_complete",
+                            "leaf_batch",
+                            pending,
+                            None,
+                            LogInfo::scanned(&summary, started),
+                        );
+                        indexed += summary.indexed;
+                        deleted += summary.deleted;
+                        pending.retry_paths.retain(|old, _| {
+                            !chunk.iter().any(|path| {
+                                crate::unicode::path_starts_with_nfc(
+                                    Path::new(old),
+                                    Path::new(path),
+                                )
+                            })
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        log_work(
+                            &mut diagnostics,
+                            "scan_failed",
+                            "leaf_batch",
+                            pending,
+                            None,
+                            LogInfo {
+                                elapsed_ms: started.elapsed().as_millis(),
+                                ..LogInfo::default()
+                            },
+                        );
+                        // No leaf committed. Replay separately so one persistent
+                        // error cannot prevent unaffected siblings progressing.
+                        eprintln!("watch: leaf batch failed: {err}; retrying separately");
+                    }
                 }
-                Ok(summary) => {
-                    log_work(
-                        &mut diagnostics,
-                        "scan_incomplete",
-                        "subtree",
-                        pending,
-                        Some(Path::new(&path)),
-                        LogInfo::scanned(&summary, started),
-                    );
-                    log_scan_warnings(&path, &summary);
-                    let retry_original = summary.retry_paths.is_empty();
-                    retain_incomplete(pending, summary);
-                    retry_original
+            }
+            for path in chunk {
+                let started = Instant::now();
+                log_work(
+                    &mut diagnostics,
+                    "scan_start",
+                    "subtree",
+                    pending,
+                    Some(Path::new(path)),
+                    LogInfo {
+                        retry_due: retrying,
+                        ..LogInfo::default()
+                    },
+                );
+                let retry = match refresh(Path::new(path)) {
+                    Ok(summary) if summary.warnings.is_empty() => {
+                        log_work(
+                            &mut diagnostics,
+                            "scan_complete",
+                            "subtree",
+                            pending,
+                            Some(Path::new(path)),
+                            LogInfo::scanned(&summary, started),
+                        );
+                        indexed += summary.indexed;
+                        deleted += summary.deleted;
+                        pending.retry_paths.retain(|old, _| {
+                            !crate::unicode::path_starts_with_nfc(Path::new(old), Path::new(path))
+                        });
+                        false
+                    }
+                    Ok(summary) => {
+                        log_work(
+                            &mut diagnostics,
+                            "scan_incomplete",
+                            "subtree",
+                            pending,
+                            Some(Path::new(path)),
+                            LogInfo::scanned(&summary, started),
+                        );
+                        log_scan_warnings(path, &summary);
+                        let retry_original = summary.retry_paths.is_empty();
+                        retain_incomplete(pending, summary);
+                        retry_original
+                    }
+                    Err(err) => {
+                        log_work(
+                            &mut diagnostics,
+                            "scan_failed",
+                            "subtree",
+                            pending,
+                            Some(Path::new(path)),
+                            LogInfo {
+                                elapsed_ms: started.elapsed().as_millis(),
+                                ..LogInfo::default()
+                            },
+                        );
+                        eprintln!("watch: refresh failed for {path}: {err}; retry retained");
+                        true
+                    }
+                };
+                if retry {
+                    pending.retry_paths.insert(path.clone(), 0);
                 }
-                Err(err) => {
-                    log_work(
-                        &mut diagnostics,
-                        "scan_failed",
-                        "subtree",
-                        pending,
-                        Some(Path::new(&path)),
-                        LogInfo {
-                            elapsed_ms: started.elapsed().as_millis(),
-                            ..LogInfo::default()
-                        },
-                    );
-                    eprintln!("watch: refresh failed for {path}: {err}; retry retained");
-                    true
-                }
-            };
-            if retry {
-                pending.retry_paths.insert(path, 0);
             }
         }
         if total > 0 {
@@ -1894,22 +1981,6 @@ mod macos_impl {
         accepted
     }
 
-    fn runtime_excludes(mut excludes: Vec<String>, db_path: &Path) -> Vec<String> {
-        for pattern in [".local/share/macevery", ".codex", ".gemini", ".cursor"] {
-            push_exclude_once(&mut excludes, pattern.to_string());
-        }
-        if let Some(parent) = db_path.parent() {
-            push_exclude_once(&mut excludes, parent.to_string_lossy().to_string());
-        }
-        excludes
-    }
-
-    fn push_exclude_once(excludes: &mut Vec<String>, pattern: String) {
-        if !excludes.iter().any(|value| value == &pattern) {
-            excludes.push(pattern);
-        }
-    }
-
     fn is_ignored_event_path(path: &str, db_path: &Path, db_dir: Option<&Path>) -> bool {
         let event_path = Path::new(path);
         if event_path == db_path || crate::unicode::paths_nfc_eq(path, &db_path.to_string_lossy()) {
@@ -2094,6 +2165,141 @@ mod macos_impl {
                 |path| refresh_path(db, path, &[]),
                 || refresh_roots(db, roots, &[]),
             );
+        }
+
+        #[test]
+        fn shared_database_directory_accepts_siblings_without_self_logging() {
+            let path = Path::new("/fixture/Café/index.sqlite");
+            let excludes = runtime_excludes(vec![], path);
+            let filter = EventFilter::new(path, &excludes);
+            for name in crate::config::db_control_paths(path) {
+                let spelling = name.replace("Café", "Cafe\u{301}");
+                assert!(!filter.accepts(&spelling, 0));
+            }
+            assert_eq!(filter.counters.received.load(Ordering::Relaxed), 0);
+            assert!(filter.accepts("/fixture/Café/index.sqlite.txt", 0));
+            assert!(filter.accepts("/fixture/Café/index.sqlite", FLAG_USER_DROPPED));
+        }
+
+        #[test]
+        fn leaf_batch_failure_replays_siblings_and_blocks_checkpoint_until_retry() {
+            let temp = temp_dir("batch-failure");
+            let db = Database::open(temp.join("index.sqlite")).unwrap();
+            let paths = ["a", "b", "c"].map(|n| temp.join(n).to_string_lossy().into_owned());
+            let mut pending = PendingWork::default();
+            for (i, p) in paths.iter().enumerate() {
+                fs::write(p, b"data").unwrap();
+                pending.add(event(Path::new(p), 10 + i as u64));
+            }
+            db.set_meta(META_LAST_EVENT_ID, "9").unwrap();
+            let before = db.content_stamp().unwrap();
+            let conn = crate::sqlite::Connection::open_existing(db.path()).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER reject_b BEFORE INSERT ON files WHEN NEW.basename='b'
+                BEGIN SELECT RAISE(ABORT,'write stopped'); END;",
+            )
+            .unwrap();
+            assert!(refresh_leaf_batch(&db, &paths, &[]).is_err());
+            assert_eq!(db.content_stamp().unwrap(), before);
+            assert!(db.all_records().unwrap().is_empty());
+            let run = |p: &mut PendingWork| {
+                process_pending_with_batch(
+                    p,
+                    true,
+                    |path| refresh_path(&db, path, &[]),
+                    || panic!("no root scan"),
+                    None,
+                    Some((&db, &[])),
+                )
+            };
+            run(&mut pending);
+            assert_eq!(db.all_records().unwrap().len(), 2);
+            assert_eq!(pending.retry_paths.keys().collect::<Vec<_>>(), [&paths[1]]);
+            assert!(!persist_checkpoint(&db, &mut pending));
+            assert_eq!(
+                db.get_meta(META_LAST_EVENT_ID).unwrap().as_deref(),
+                Some("9")
+            );
+            conn.execute_batch("DROP TRIGGER reject_b;").unwrap();
+            run(&mut pending);
+            assert!(persist_checkpoint(&db, &mut pending));
+            assert_eq!(
+                db.get_meta(META_LAST_EVENT_ID).unwrap().as_deref(),
+                Some("12")
+            );
+            assert_eq!(db.all_records().unwrap().len(), 3);
+            drop(conn);
+            drop(db);
+            fs::remove_dir_all(temp).unwrap();
+        }
+
+        #[test]
+        fn leaf_batches_are_bounded_exact_and_leave_unrelated_siblings_alone() {
+            let temp = temp_dir("batch-leaves");
+            let db = Database::open(temp.join("index.sqlite")).unwrap();
+            let root = temp.join("input");
+            let old_dir = root.join("p000");
+            fs::create_dir_all(&old_dir).unwrap();
+            fs::write(old_dir.join("orphan"), b"gone").unwrap();
+            refresh_roots(&db, std::slice::from_ref(&root), &[]).unwrap();
+            fs::remove_dir_all(&old_dir).unwrap();
+            let paths = (0..LEAF_BATCH_SIZE + 2)
+                .map(|i| root.join(format!("p{i:03}")).to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            for p in &paths {
+                fs::write(p, b"v1").unwrap();
+            }
+            fs::write(root.join("unrelated"), b"not part of this event").unwrap();
+            assert!(refresh_leaf_batch(&db, &paths, &[]).unwrap().is_none());
+            let run = || {
+                let mut pending = PendingWork::default();
+                for (i, p) in paths.iter().enumerate() {
+                    pending.add(event(Path::new(p), i as u64 + 1));
+                }
+                process_pending_with_batch(
+                    &mut pending,
+                    true,
+                    |_| panic!("batch eligible"),
+                    || panic!("no rescan"),
+                    None,
+                    Some((&db, &[])),
+                );
+                assert!(!pending.has_work());
+            };
+            run();
+            let state = db.content_stamp().unwrap();
+            let records = db.all_records().unwrap();
+            assert_eq!(records.len(), paths.len() + 1);
+            assert!(!records
+                .iter()
+                .any(|r| r.basename == "orphan" || r.basename == "unrelated"));
+            assert!(records
+                .iter()
+                .any(|r| r.basename == "p000" && r.kind == crate::model::FileKind::File));
+            run();
+            assert_eq!(db.content_stamp().unwrap(), state);
+            assert_eq!(db.all_records().unwrap(), records);
+            let mut mixed = paths[..2].to_vec();
+            mixed.push(root.to_string_lossy().into_owned());
+            assert!(refresh_leaf_batch(&db, &mixed, &[]).unwrap().is_none());
+            fs::remove_file(&paths[1]).unwrap();
+            assert!(refresh_leaf_batch(&db, &paths[..2], &[]).unwrap().is_none());
+            let mut pending = PendingWork::default();
+            for p in &paths[..2] {
+                pending.add(event(Path::new(p), 235));
+            }
+            process_pending_with_batch(
+                &mut pending,
+                true,
+                |p| refresh_path(&db, p, &[]),
+                || panic!("no rescan"),
+                None,
+                Some((&db, &[])),
+            );
+            assert!(!pending.has_work());
+            assert_eq!(db.all_records().unwrap().len(), records.len() - 1);
+            drop(db);
+            fs::remove_dir_all(temp).unwrap();
         }
 
         #[test]
@@ -2600,6 +2806,38 @@ mod macos_impl {
         }
 
         #[test]
+        fn merged_worker_overflow_accepts_normalized_descendants_and_recovers() {
+            let roots = vec![PathBuf::from("/X/Café")];
+            let mut pending = PendingWork::default();
+            let mut incoming = PendingWork::default();
+            for n in 0..INBOX_MAX_PATHS / 2 {
+                pending.retry_paths.insert(format!("/X/Café/retry-{n}"), 0);
+                incoming.insert_path(format!("/X/Café/incoming-{n}"), 0);
+            }
+            pending.merge_incoming(incoming);
+            assert!(enforce_worker_plan_bound(&mut pending, &roots));
+            assert!(!pending.worker_overflow);
+            let mut next = PendingWork::default();
+            next.add_scoped(event(Path::new("/X/Cafe\u{301}/changed"), 24), &roots);
+            pending.merge_incoming(next);
+            assert_eq!(worker_plan_size(&pending).0, INBOX_MAX_PATHS + 1);
+            assert!(enforce_worker_plan_bound(&mut pending, &roots));
+            assert!(pending.full_recovery_obligation && !pending.worker_scope_failure);
+            let mut later = PendingWork::default();
+            later.add_scoped(event(Path::new("/X/Café/later"), 25), &roots);
+            pending.merge_incoming(later);
+            assert!(pending.paths.contains_key("/X/Café/later"));
+            process_pending(
+                &mut pending,
+                true,
+                |_| panic!("root scan required"),
+                || Ok(IndexSummary::default()),
+            );
+            assert!(!pending.has_work());
+            assert_eq!(pending.max_event_id, 25);
+        }
+
+        #[test]
         fn unexpected_uncovered_cleanup_is_never_claimed_by_configured_root_recovery() {
             let mut pending = PendingWork {
                 full_recovery_obligation: true,
@@ -2666,7 +2904,7 @@ mod macos_impl {
             let db_path = root.join("state/index.sqlite");
             let roots = vec![root.clone(), other.clone()];
             let excludes = runtime_excludes(
-                ["Library", ".cargo/registry", ".npm", ".cache"]
+                ["Library", ".cargo/registry", ".npm", ".cache", "state"]
                     .map(str::to_string)
                     .to_vec(),
                 &db_path,

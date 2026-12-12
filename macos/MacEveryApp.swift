@@ -13,7 +13,8 @@ struct SearchResult: Codable, Identifiable, Hashable {
     let mtime: Int64?
     let score: Int64
 
-    var id: String { path }
+    // Swift String equality merges canonically equivalent spellings.
+    var id: Data { Data(path.utf8) }
 }
 
 struct IndexStatus: Codable {
@@ -26,6 +27,8 @@ struct IndexStatus: Codable {
     let last_indexed_at: Int64?
     let roots: [String]
     let excludes: [String]
+    let default_excludes: [String]?
+    let protected_excludes: [String]?
 
     var total: Int64 { files + dirs + apps + symlinks + others }
 }
@@ -35,6 +38,8 @@ struct IndexBootstrap: Codable {
     let has_records: Bool
     let roots: [String]
     let excludes: [String]
+    let default_excludes: [String]?
+    let protected_excludes: [String]?
     let last_indexed_at: Int64?
 }
 
@@ -318,7 +323,9 @@ enum SearchPerformanceMode: String, CaseIterable, Identifiable {
     }
 
     func save() {
+#if !MACEVERY_TESTING
         UserDefaults.standard.set(rawValue, forKey: "searchPerformanceMode")
+#endif
     }
 }
 
@@ -624,6 +631,7 @@ enum CommandRunError: LocalizedError {
     case timedOut
     case outputLimitExceeded
     case outputReadTimedOut
+    case childStopTimedOut
 
     var errorDescription: String? {
         switch self {
@@ -631,6 +639,7 @@ enum CommandRunError: LocalizedError {
         case .timedOut: return "Command timed out"
         case .outputLimitExceeded: return "Command output exceeded the size limit"
         case .outputReadTimedOut: return "Command output did not close after exit"
+        case .childStopTimedOut: return "The watcher or search service did not stop in time. The index is unchanged."
         }
     }
 }
@@ -826,6 +835,7 @@ final class SearchViewModel: ObservableObject {
     @Published private(set) var isBootstrapping = false
     @Published var isSearching = false
     @Published var isIndexing = false
+    @Published private(set) var indexNotice: String?
     @Published var message = "Ready"
     @Published var settings = IndexSettings.defaultSettings()
     @Published var permissionStatus: PermissionStatus = .unknown
@@ -864,7 +874,7 @@ final class SearchViewModel: ObservableObject {
     private var pendingServiceSearchRetry: DispatchWorkItem?
     private var activeCLICancellation: CommandCancellation?
     private var pendingSearch: DispatchWorkItem?
-    private var searchGeneration = 0
+    private(set) var searchGeneration = 0
     private var watchProcess: Process?
     private var watchStdout: Pipe?
     private var watchStderr: Pipe?
@@ -872,6 +882,9 @@ final class SearchViewModel: ObservableObject {
     private var searchServiceProcess: Process?
     private var searchServiceStdout: Pipe?
     private var searchServiceStderr: Pipe?
+    private let childStopTimeout: TimeInterval
+    private weak var lateWatcherStop: Process?
+    private weak var lateServiceStop: Process?
     private var hotKey: GlobalHotKey?
     private var hasAttemptedInitialIndex = false
     private var hasStartedBootstrap = false
@@ -918,7 +931,8 @@ final class SearchViewModel: ObservableObject {
         managesChildProcesses: Bool = true,
         searchDebounceDelay: TimeInterval = 0.12,
         startupCountsTimeout: TimeInterval = 60,
-        serviceStatusRetryDelay: TimeInterval = 0.5
+        serviceStatusRetryDelay: TimeInterval = 0.5,
+        childStopTimeout: TimeInterval = 3
     ) {
         self.cli = cli
         self.searchSession = searchSession
@@ -926,11 +940,12 @@ final class SearchViewModel: ObservableObject {
         self.searchDebounceDelay = searchDebounceDelay
         self.startupCountsTimeout = max(0.05, startupCountsTimeout)
         self.serviceStatusRetryDelay = max(0.005, serviceStatusRetryDelay)
+        self.childStopTimeout = childStopTimeout
     }
 
     var selectedResult: SearchResult? {
-        guard let selectedPath else { return nil }
-        return results.first { $0.path == selectedPath }
+        guard !isIndexing, !isSearching, let selectedPath else { return nil }
+        return results.first { $0.path.utf8.elementsEqual(selectedPath.utf8) }
     }
 
     var hasIndexedRecords: Bool {
@@ -949,7 +964,7 @@ final class SearchViewModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let output: CommandOutput
             do {
-                output = try self.cli.run(["bootstrap", "--json"])
+                output = try self.cli.run(["bootstrap", "--json", "--with-defaults"])
             } catch {
                 DispatchQueue.main.async {
                     guard generation == self.indexReadGeneration else { return }
@@ -992,12 +1007,18 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
+    var protectedExcludes: [String] {
+        status?.protected_excludes ?? startupBootstrap?.protected_excludes ?? []
+    }
+
     private func applyIndexConfiguration(roots: [String], excludes: [String]) {
         if !roots.isEmpty {
             settings.rootsText = roots.joined(separator: "\n")
         }
-        if !excludes.isEmpty {
-            settings.excludesText = excludes.joined(separator: "\n")
+        if !roots.isEmpty || !excludes.isEmpty {
+            // Existing databases may have stored the always-on rules as defaults.
+            let locked = protectedExcludes
+            settings.excludesText = excludes.filter { !locked.contains($0) }.joined(separator: "\n")
         }
     }
 
@@ -1005,6 +1026,7 @@ final class SearchViewModel: ObservableObject {
         guard !hasRecords, roots.isEmpty, !hasAttemptedInitialIndex, !isIndexing else { return false }
         hasAttemptedInitialIndex = true
         settings = IndexSettings.defaultSettings()
+        resetDefaultExcludes()
         message = "Building initial index..."
         rebuildIndex()
         return true
@@ -1034,7 +1056,7 @@ final class SearchViewModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result: Result<CommandOutput, Error>
             do {
-                result = .success(try cli.run(["status", "--json"], cancellation: request.cancellation))
+                result = .success(try cli.run(["status", "--json", "--with-defaults"], cancellation: request.cancellation))
             } catch {
                 result = .failure(error)
             }
@@ -1133,6 +1155,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     func rebuildIndex() {
+        guard !isIndexing else { return }
         let roots = settings.roots
         guard !roots.isEmpty else {
             message = "No index roots configured"
@@ -1145,46 +1168,67 @@ final class SearchViewModel: ObservableObject {
         startupCountsGeneration = nil
         startupCountsDeadline = nil
         isBootstrapping = false
-        stopWatcher()
-        stopSearchService()
+        hasAttemptedInitialIndex = true
         isIndexing = true
+        scheduleSearch() // Invalidate pending requests and every old row action.
+        // Retain ownership and keep draining pipes until both children exit.
+        cancelServiceStatusPolling()
+        lateWatcherStop = nil
+        lateServiceStop = nil
+        let stopping = [watchProcess, searchServiceProcess].compactMap { $0 }
+        for process in stopping where process.isRunning { process.terminate() }
+        serviceStatus = nil
+        indexNotice = nil
         message = "Indexing..."
 
-        let excludes = settings.excludes
+        let rules = settings.excludesText == nil ? [] : ["--replace-excludes"]
+        let args = ["index", "--rebuild"] + rules + settings.excludes.flatMap { ["--exclude", $0] } + roots
         DispatchQueue.global(qos: .userInitiated).async {
-            var args = ["index", "--rebuild"]
-            for exclude in excludes {
-                args.append("--exclude")
-                args.append(exclude)
-            }
-            args.append(contentsOf: roots)
-
-            let output: CommandOutput
-            do {
-                output = try self.cli.run(args, timeout: 3600)
-            } catch {
-                DispatchQueue.main.async {
-                    self.indexReadGeneration += 1
-                    self.cancelStatusRefresh()
-                    self.isIndexing = false
-                    self.message = "Index failed: \(error.localizedDescription)"
+            // Never run the writer concurrently with a previous watcher.
+            let deadline = ProcessInfo.processInfo.systemUptime + self.childStopTimeout
+            while stopping.contains(where: \.isRunning) {
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    DispatchQueue.main.async {
+                        // Only the same child's eventual exit may trigger recovery.
+                        self.lateWatcherStop = self.watchProcess
+                        self.lateServiceStop = self.searchServiceProcess
+                        self.finishRebuild(.failure(CommandRunError.childStopTimedOut))
+                    }
+                    return
                 }
-                return
+                Thread.sleep(forTimeInterval: 0.02)
             }
-
+            let result = Result { try self.cli.run(args, timeout: 3600) }
             DispatchQueue.main.async {
-                self.indexReadGeneration += 1
-                self.cancelStatusRefresh()
-                self.isIndexing = false
-                if output.exitCode == 0 {
-                    self.message = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.refreshStatus()
-                    self.scheduleSearch()
-                } else {
-                    self.message = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
+                self.finishRebuild(result)
             }
         }
+    }
+
+    private func finishRebuild(_ result: Result<CommandOutput, Error>) {
+        indexReadGeneration += 1
+        cancelStatusRefresh()
+        isIndexing = false
+        switch result {
+        case .success(let output) where output.exitCode == 0:
+            message = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let warnings = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !warnings.isEmpty { indexNotice = "Index incomplete: \(warnings)" }
+            refreshStatus()
+            scheduleSearch()
+            return
+        case .success(let output):
+            indexNotice = "Index failed: \(output.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+        case .failure(let error):
+            indexNotice = "Index failed: \(error.localizedDescription)"
+        }
+
+        // Failed rebuilds roll back. Restart the old index without waiting for a full count.
+        message = indexNotice ?? "Index failed"
+        if hasIndexedRecords { startSearchServiceIfNeeded() }
+        startWatcherIfNeeded()
+        if hasIndexedRecords { scheduleSearch() }
+        if status == nil && startupBootstrap == nil { refreshStatus() }
     }
 
     func openSelection() {
@@ -1253,15 +1297,17 @@ final class SearchViewModel: ObservableObject {
     }
 
     func addExclude(_ value: String) {
-        settings.excludesText = IndexSettings.addLine(value, to: settings.excludesText)
+        guard !protectedExcludes.contains(value.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        settings.excludesText = IndexSettings.addLine(value, to: settings.excludesText ?? "")
     }
 
     func removeExclude(_ value: String) {
-        settings.excludesText = IndexSettings.removeLine(value, from: settings.excludesText)
+        settings.excludesText = IndexSettings.removeLine(value, from: settings.excludesText ?? "")
     }
 
     func resetDefaultExcludes() {
-        settings.excludesText = IndexSettings.defaultExcludesText()
+        let defaults = status?.default_excludes ?? startupBootstrap?.default_excludes
+        settings.excludesText = defaults?.joined(separator: "\n")
     }
 
     func openFullDiskAccessSettings() {
@@ -1289,6 +1335,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     func startSearchServiceIfNeeded() {
+        guard !isIndexing else { return }
 #if MACEVERY_TESTING
         childStartObserverForTesting?("serve")
 #endif
@@ -1327,10 +1374,12 @@ final class SearchViewModel: ObservableObject {
         }
         process.terminationHandler = { [weak self] process in
             DispatchQueue.main.async {
-                if self?.searchServiceProcess === process {
-                    self?.searchServiceProcess = nil
-                    self?.cancelServiceStatusPolling()
-                    self?.finishStartupCounts()
+                guard let self, self.searchServiceProcess === process else { return }
+                self.searchServiceProcess = nil
+                self.cancelServiceStatusPolling()
+                self.finishStartupCounts()
+                if self.lateServiceStop === process && self.hasIndexedRecords {
+                    self.startSearchServiceIfNeeded()
                 }
             }
         }
@@ -1346,6 +1395,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     func restartSearchService() {
+        guard !isIndexing && lateServiceStop?.isRunning != true else { return }
         stopSearchService()
         serviceStatus = nil
         if hasIndexedRecords {
@@ -1440,6 +1490,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     func stopSearchService() {
+        lateServiceStop = nil
         cancelServiceStatusPolling()
         searchServiceStdout?.fileHandleForReading.readabilityHandler = nil
         searchServiceStderr?.fileHandleForReading.readabilityHandler = nil
@@ -1452,7 +1503,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     func startWatcherIfNeeded() {
-        guard !indexRoots.isEmpty else { return }
+        guard !isIndexing, !indexRoots.isEmpty else { return }
 #if MACEVERY_TESTING
         childStartObserverForTesting?("watch")
 #endif
@@ -1530,8 +1581,9 @@ final class SearchViewModel: ObservableObject {
             self.watchProcess = nil
             self.watchStdout = nil
             self.watchStderr = nil
+            if self.lateWatcherStop === process { self.startWatcherIfNeeded() }
         }) { [weak self, weak process] text in
-            guard let self, let process, self.watchProcess === process else { return }
+            guard let self, let process, self.watchProcess === process, !self.isIndexing else { return }
             if self.message != text { self.message = text }
         }
     }
@@ -1550,6 +1602,7 @@ final class SearchViewModel: ObservableObject {
 #endif
 
     func stopWatcher() {
+        lateWatcherStop = nil
         watchMessageRelay?.invalidate()
         watchMessageRelay = nil
         watchStdout?.fileHandleForReading.readabilityHandler = nil
@@ -1562,8 +1615,12 @@ final class SearchViewModel: ObservableObject {
         watchStderr = nil
     }
 
-    func select(_ result: SearchResult) {
+    @discardableResult
+    func select(_ result: SearchResult, generation: Int? = nil) -> Bool {
+        guard !isIndexing, !isSearching, generation == nil || generation == searchGeneration,
+              results.contains(where: { $0.path.utf8.elementsEqual(result.path.utf8) }) else { return false }
         selectedPath = result.path
+        return true
     }
 
     private func copyText(_ value: String, message: String) {
@@ -1601,12 +1658,10 @@ final class SearchViewModel: ObservableObject {
         activeCLICancellation = nil
         cliSearchQueue.cancelAllOperations()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            results = []
-            selectedPath = nil
-            isSearching = false
-            return
-        }
+        selectedPath = nil
+        results = []
+        isSearching = !trimmed.isEmpty && !isIndexing
+        guard isSearching else { return }
 
         let item = DispatchWorkItem { [weak self] in
             guard let self, generation == self.searchGeneration else { return }
@@ -1618,7 +1673,6 @@ final class SearchViewModel: ObservableObject {
 
     private func performSearch(_ query: String, generation: Int) {
         guard generation == searchGeneration else { return }
-        isSearching = true
         startSearchServiceIfNeeded()
         performServiceSearch(query, generation: generation)
     }
@@ -1878,14 +1932,15 @@ final class SearchViewModel: ObservableObject {
 
 struct IndexSettings {
     var rootsText: String
-    var excludesText: String
+    // nil means use CLI defaults before bootstrap. An empty string explicitly disables editable excludes.
+    var excludesText: String?
 
     var roots: [String] {
         lines(from: rootsText)
     }
 
     var excludes: [String] {
-        lines(from: excludesText)
+        lines(from: excludesText ?? "")
     }
 
     static func defaultSettings() -> IndexSettings {
@@ -1895,46 +1950,8 @@ struct IndexSettings {
                 home,
                 "/Applications"
             ].joined(separator: "\n"),
-            excludesText: defaultExcludesText()
+            excludesText: nil
         )
-    }
-
-    static func defaultExcludesText() -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        var excludes = [
-            "node_modules",
-            ".git",
-            "target",
-            "dist",
-            "build",
-            ".build",
-            ".Trash",
-            ".codex",
-            ".gemini",
-            ".cursor",
-            ".local/share/macevery",
-            "Library/Caches",
-            "Library/Developer",
-            "Library/Application Support",
-            "Library/Containers",
-            "Library/Group Containers",
-            "Library/Mail",
-            "Library/Messages",
-            "Library/Logs",
-            "Library/Saved Application State",
-            ".cache",
-            ".npm",
-            ".cargo/registry",
-            "DerivedData",
-            ".DS_Store"
-        ]
-        excludes.append(contentsOf: [
-            "\(home)/Library/Safari",
-            "\(home)/Library/Cookies",
-            "\(home)/Library/Metadata",
-            "\(home)/Library/Accounts"
-        ])
-        return excludes.joined(separator: "\n")
     }
 
     static func addLine(_ value: String, to text: String) -> String {
@@ -2201,6 +2218,7 @@ struct ContentView: View {
                     )
                     if model.results.isEmpty {
                         EmptyResultsView(
+                            isSearching: model.isSearching,
                             hasQuery: !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                             hasIndex: model.hasIndexedRecords,
                             isIndexing: model.isIndexing,
@@ -2211,63 +2229,65 @@ struct ContentView: View {
                     } else {
                         ScrollView {
                             LazyVStack(spacing: 0) {
+                                let generation = model.searchGeneration
                                 ForEach(model.results) { result in
                                     ResultRow(
                                         result: result,
-                                        isSelected: result.path == model.selectedPath,
+                                        isSelected: model.selectedPath?.utf8.elementsEqual(result.path.utf8) == true,
                                         widths: columnWidths,
                                         tableWidth: tableWidth
                                     )
                                     .onTapGesture {
-                                        model.select(result)
+                                        model.select(result, generation: generation)
                                     }
                                     .onTapGesture(count: 2) {
-                                        model.select(result)
+                                        guard model.select(result, generation: generation) else { return }
                                         model.openSelection()
                                     }
                                     .onDrag {
-                                        NSItemProvider(object: URL(fileURLWithPath: result.path) as NSURL)
+                                        guard generation == model.searchGeneration else { return NSItemProvider() }
+                                        return NSItemProvider(object: URL(fileURLWithPath: result.path) as NSURL)
                                     }
                                     .contextMenu {
                                         Button {
-                                            model.select(result)
+                                            guard model.select(result, generation: generation) else { return }
                                             model.openSelection()
                                         } label: {
                                             Label("Open", systemImage: "arrow.up.forward.app")
                                         }
                                         Button {
-                                            model.select(result)
+                                            guard model.select(result, generation: generation) else { return }
                                             model.revealSelection()
                                         } label: {
                                             Label("Reveal in Finder", systemImage: "finder")
                                         }
                                         Button {
-                                            model.select(result)
+                                            guard model.select(result, generation: generation) else { return }
                                             model.quickLookSelection()
                                         } label: {
                                             Label("Quick Look", systemImage: "eye")
                                         }
                                         Divider()
                                         Button {
-                                            model.select(result)
+                                            guard model.select(result, generation: generation) else { return }
                                             model.copySelection()
                                         } label: {
                                             Label("Copy Path", systemImage: "doc.on.doc")
                                         }
                                         Button {
-                                            model.select(result)
+                                            guard model.select(result, generation: generation) else { return }
                                             model.copyNameSelection()
                                         } label: {
                                             Label("Copy Name", systemImage: "textformat")
                                         }
                                         Button {
-                                            model.select(result)
+                                            guard model.select(result, generation: generation) else { return }
                                             model.copyParentSelection()
                                         } label: {
                                             Label("Copy Parent Folder", systemImage: "folder")
                                         }
                                         Button {
-                                            model.select(result)
+                                            guard model.select(result, generation: generation) else { return }
                                             model.copyFileSelection()
                                         } label: {
                                             Label("Copy File", systemImage: "doc")
@@ -2299,9 +2319,17 @@ struct ContentView: View {
                 Text("Indexing")
                     .fontWeight(.medium)
             }
-            Text(model.message)
-                .lineLimit(1)
-                .foregroundStyle(.secondary)
+            if let notice = model.indexNotice {
+                Label(notice, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .help(notice)
+            }
+            if model.indexNotice != model.message {
+                Text(model.message)
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+            }
             Spacer()
             if let path = model.selectedPath {
                 Text(path)
@@ -2549,6 +2577,7 @@ struct ResultRow: View {
 }
 
 struct EmptyResultsView: View {
+    let isSearching: Bool
     let hasQuery: Bool
     let hasIndex: Bool
     let isIndexing: Bool
@@ -2562,7 +2591,7 @@ struct EmptyResultsView: View {
             Text(title)
                 .font(.headline)
                 .foregroundStyle(.secondary)
-            if !hasIndex && !isIndexing {
+            if !hasIndex && !isIndexing && !isSearching {
                 Button {
                     onIndex()
                 } label: {
@@ -2581,6 +2610,7 @@ struct EmptyResultsView: View {
 
     private var title: String {
         if isIndexing { return "Indexing" }
+        if isSearching { return "Searching…" }
         if !hasIndex { return "No Index Yet" }
         return hasQuery ? "No Results" : "No Query"
     }
@@ -2795,11 +2825,10 @@ struct SettingsView: View {
                 onAdd: { value in model.addExclude(value) },
                 onRemove: { value in model.removeExclude(value) },
                 onPick: nil,
-                trailingAction: {
-                    model.resetDefaultExcludes()
-                }
+                trailingAction: { model.resetDefaultExcludes() },
+                locked: model.protectedExcludes
             )
-            .frame(minHeight: 175)
+            .frame(minHeight: 150)
 
             HStack {
                 Spacer()
@@ -2813,6 +2842,7 @@ struct SettingsView: View {
                     Label("Rebuild", systemImage: "arrow.clockwise")
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(model.isIndexing)
             }
         }
         .padding(20)
@@ -2829,6 +2859,7 @@ struct SettingsListEditor: View {
     let onRemove: (String) -> Void
     let onPick: (() -> Void)?
     var trailingAction: (() -> Void)? = nil
+    var locked: [String] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2836,6 +2867,10 @@ struct SettingsListEditor: View {
                 Label(title, systemImage: systemImage)
                     .font(.headline)
                 Spacer()
+                if !locked.isEmpty {
+                    Label("\(locked.count) always excluded", systemImage: "lock")
+                        .foregroundStyle(.secondary)
+                }
                 if let trailingAction {
                     Button {
                         trailingAction()
@@ -2871,20 +2906,26 @@ struct SettingsListEditor: View {
 
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(values, id: \.self) { value in
+                    ForEach(values + locked, id: \.self) { value in
                         HStack(spacing: 8) {
                             Text(value)
                                 .font(.system(.body, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer()
-                            Button {
-                                onRemove(value)
-                            } label: {
-                                Image(systemName: "minus.circle")
+                            if locked.contains(value) {
+                                Image(systemName: "lock")
+                                    .foregroundStyle(.secondary)
+                                    .help("Always excluded")
+                            } else {
+                                Button {
+                                    onRemove(value)
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Remove")
                             }
-                            .buttonStyle(.borderless)
-                            .help("Remove")
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)

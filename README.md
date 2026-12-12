@@ -101,6 +101,20 @@ Create or rebuild an index:
 ./target/release/macevery index --rebuild ~ /Applications
 ```
 
+Check that every root is mounted and readable before rebuilding. A missing
+or excluded root or a failed database write leaves the previous index,
+settings and watch checkpoint intact. If a subdirectory cannot be read,
+MacEvery reports an incomplete index and saves the readable portion. Fix the
+access problem and restart the watcher to rescan the roots.
+
+Each `--exclude PATTERN` adds to the defaults. To supply the complete editable
+list, pass `--replace-excludes` with zero or more `--exclude` options.
+For example, `macevery index --rebuild --replace-excludes ~/Documents`
+clears editable exclusions for that index. Settings uses the same replacement
+mode. MacEvery always skips its control files and the protected directories
+shown in Settings. Run `macevery bootstrap --json --with-defaults` to see
+the default and protected lists separately.
+
 Search:
 
 ```bash
@@ -145,7 +159,10 @@ Open or reveal the top result:
 ./target/release/macevery reveal "invoice pdf"
 ```
 
-Inspect or clean the database:
+Inspect the database. Before running `clean`, quit MacEvery and stop any
+standalone watchers and search services. Keep them stopped until it finishes.
+The command deletes the index and its settings and checks for exclusive
+SQLite access first.
 
 ```bash
 ./target/release/macevery status
@@ -284,10 +301,10 @@ can also verify the service manually:
 curl 'http://127.0.0.1:17649/status'
 ```
 
-If the database looks corrupted or you want a clean rebuild:
+To rebuild an existing index, keep the current database in place so a failed
+rebuild can roll back. Use the roots and exclusions you want to keep.
 
 ```bash
-./target/release/macevery clean
 ./target/release/macevery index --rebuild ~ /Applications
 ```
 
