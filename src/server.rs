@@ -2,7 +2,8 @@ use crate::compact_index::{ApplyOutcome, CompactIndex, SnapshotDiff, SnapshotDif
 use crate::config::default_db_path;
 use crate::db::{ContentObserver, ContentStamp, Database, FileChange, FileChangeRead};
 use crate::error::{MacEveryError, Result};
-use crate::model::{FileKind, SearchOptions, SearchResult};
+use crate::json::{json_escape, search_results_json};
+use crate::model::{now_epoch, FileKind, SearchOptions, SearchResult};
 use crate::process_lifetime;
 use crate::search;
 use crate::serve_memory::{MemoryAudit, Snapshot as MemorySnapshot, TrafficCounters};
@@ -13,9 +14,9 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, TryLockError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:17649";
 const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 2_560 * 1024 * 1024;
@@ -23,6 +24,7 @@ const ESTIMATED_RECORD_BYTES: u64 = 900;
 const ESTIMATED_COMPACT_RECORD_BYTES: u64 = 420;
 const DEFAULT_MAX_ACTIVE_REQUESTS: usize = 64;
 const DEFAULT_MAX_ACTIVE_SEARCHES: usize = 2;
+const SEARCH_WAIT: Duration = Duration::from_millis(25);
 const MAX_INCREMENTAL_EVENTS: usize = crate::db::FILE_CHANGE_RETENTION as usize;
 const MAX_INCREMENTAL_IDS: usize = 8192;
 const SNAPSHOT_DIFF_LIMITS: SnapshotDiffLimits = SnapshotDiffLimits {
@@ -93,10 +95,12 @@ pub fn serve(addr: Option<String>, backend: BackendPreference) -> Result<()> {
     state.memory_audit.start();
     let state = Arc::new(RwLock::new(state));
     let active_requests = Arc::new(AtomicUsize::new(0));
-    let max_active_requests = max_active_requests();
+    let max_active_requests =
+        configured_limit("MACEVERY_MAX_ACTIVE_REQUESTS", DEFAULT_MAX_ACTIVE_REQUESTS);
     let search_slots = Arc::new(SearchSlots {
-        active: Arc::new(AtomicUsize::new(0)),
-        limit: max_active_searches(),
+        active: Mutex::new(0),
+        available: Condvar::new(),
+        limit: configured_limit("MACEVERY_MAX_ACTIVE_SEARCHES", DEFAULT_MAX_ACTIVE_SEARCHES),
         traffic: Arc::clone(&traffic),
     });
     for stream in listener.incoming() {
@@ -134,12 +138,6 @@ pub fn serve(addr: Option<String>, backend: BackendPreference) -> Result<()> {
 struct ActiveRequestGuard {
     active: Arc<AtomicUsize>,
     traffic: Arc<TrafficCounters>,
-    completion: CompletionKind,
-}
-
-enum CompletionKind {
-    Http,
-    Search,
 }
 
 impl ActiveRequestGuard {
@@ -156,7 +154,6 @@ impl ActiveRequestGuard {
         Some(Self {
             active: Arc::clone(active),
             traffic: Arc::clone(traffic),
-            completion: CompletionKind::Http,
         })
     }
 }
@@ -164,29 +161,40 @@ impl ActiveRequestGuard {
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::AcqRel);
-        match self.completion {
-            CompletionKind::Http => self.traffic.http_complete(),
-            CompletionKind::Search => self.traffic.search_complete(),
-        }
+        self.traffic.http_complete();
     }
 }
 
 struct SearchSlots {
-    active: Arc<AtomicUsize>,
+    active: Mutex<usize>,
+    available: Condvar,
     limit: usize,
     traffic: Arc<TrafficCounters>,
 }
 
+struct SearchGuard<'a>(&'a SearchSlots);
+
 impl SearchSlots {
-    fn try_acquire(&self) -> Option<ActiveRequestGuard> {
-        try_acquire_request_slot(&self.active, self.limit).then(|| {
-            self.traffic.search_start();
-            ActiveRequestGuard {
-                active: Arc::clone(&self.active),
-                traffic: Arc::clone(&self.traffic),
-                completion: CompletionKind::Search,
-            }
-        })
+    // The HTTP cap bounds waiters too. Never queue with a snapshot lock held.
+    fn acquire(&self, timeout: Duration) -> Option<SearchGuard<'_>> {
+        let (mut active, _) = self
+            .available
+            .wait_timeout_while(self.active.lock().unwrap(), timeout, |n| *n >= self.limit)
+            .unwrap();
+        if *active >= self.limit {
+            return None;
+        }
+        *active += 1;
+        self.traffic.search_start();
+        Some(SearchGuard(self))
+    }
+}
+
+impl Drop for SearchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.traffic.search_complete();
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.available.notify_one();
     }
 }
 
@@ -375,19 +383,7 @@ impl ServiceState {
         };
         if let Backend::Packed(index) = &self.backend {
             snapshot.memory = index.memory_breakdown();
-            let memory = snapshot.memory;
-            snapshot.capacity_bytes = [
-                memory.record_capacity_bytes,
-                memory.metadata_capacity_bytes,
-                memory.string_capacity_bytes,
-                memory.extension_capacity_bytes,
-                memory.container_bytes,
-                memory.prefix_string_bytes,
-                memory.prefix_entry_capacity_bytes,
-                memory.prefix_lookup_capacity_bytes,
-            ]
-            .into_iter()
-            .fold(0u64, |sum, bytes| sum.saturating_add(bytes as u64));
+            snapshot.capacity_bytes = snapshot.memory.capacity_bytes();
             snapshot.set_fragmentation(index.fragmentation_stats());
         }
         snapshot
@@ -674,10 +670,21 @@ impl ServiceState {
     fn search(&self, options: &SearchOptions) -> Result<Vec<SearchResult>> {
         match &self.backend {
             Backend::Packed(index) => Ok(index.search(options)),
-            Backend::Sqlite(database) => {
-                let db = lock_database(database)?;
-                search::search(&db, options)
-            }
+            Backend::Sqlite(database) => match database.try_lock() {
+                Ok(db) => search::search(&db, options),
+                Err(TryLockError::WouldBlock) => {
+                    // The search gate bounds extra readers. Never query a
+                    // replacement file before the normal refresh/migration.
+                    let db = Database::open_read_only(self.db_path.clone())?;
+                    if Some(&db.content_stamp()?) != self.loaded_stamp.as_ref() {
+                        return Err(MacEveryError::Sqlite("database changed; retry".into()));
+                    }
+                    search::search(&db, options)
+                }
+                Err(TryLockError::Poisoned(_)) => Err(MacEveryError::Sqlite(
+                    "search database lock poisoned".into(),
+                )),
+            },
             Backend::Unavailable => Err(MacEveryError::Cli(
                 "search index is unavailable; retry".to_string(),
             )),
@@ -821,7 +828,7 @@ fn handle_stream(
         }
         "/search" => {
             let options = parse_search_options(query)?;
-            let Some(_search_guard) = search_slots.try_acquire() else {
+            let Some(guard) = search_slots.acquire(SEARCH_WAIT) else {
                 return write_response(
                     &mut stream,
                     "503 Service Unavailable",
@@ -829,42 +836,31 @@ fn handle_stream(
                     "search busy; retry the latest query\n",
                 );
             };
-            if let Err(error) = ensure_fresh(&state) {
-                eprintln!("serve: index unavailable, will retry: {error}");
-                return write_response(
-                    &mut stream,
-                    "503 Service Unavailable",
-                    "text/plain; charset=utf-8",
-                    "search index unavailable; retry the latest query\n",
-                );
-            }
-            let results = {
-                let state = state
+            let body = ensure_fresh(&state).and_then(|_| {
+                let results = state
                     .read()
-                    .map_err(|_| MacEveryError::Cli("service state lock poisoned".to_string()))?;
-                state.search(&options)
-            };
-            let results = match results {
-                Ok(results) => results,
+                    .map_err(|_| MacEveryError::Cli("service state lock poisoned".to_string()))?
+                    .search(&options)?;
+                Ok(search_results_json(&results))
+            });
+            // Release before I/O, except for unusually large replies whose
+            // queued buffers must also stay bounded by the search limit.
+            if body.as_ref().map_or(true, |s| s.len() <= 256 * 1024) {
+                drop(guard);
+            }
+            match body {
+                Ok(body) => write_response(&mut stream, "200 OK", "application/json", &body),
                 Err(error) => {
-                    // A forced reload can fail between ensure_fresh and this read.
-                    // Return backpressure rather than closing TCP and provoking
-                    // the GUI's separate CLI fallback.
                     eprintln!("serve: search unavailable, will retry: {error}");
-                    return write_response(
+                    write_response(
                         &mut stream,
                         "503 Service Unavailable",
                         "text/plain; charset=utf-8",
-                        "search index unavailable; retry the latest query\n",
-                    );
+                        "search index unavailable; retry the latest query
+",
+                    )
                 }
-            };
-            write_response(
-                &mut stream,
-                "200 OK",
-                "application/json",
-                &search_results_json(&results),
-            )
+            }
         }
         _ => write_response(
             &mut stream,
@@ -921,35 +917,20 @@ fn memory_budget_bytes() -> u64 {
         .unwrap_or(DEFAULT_MEMORY_BUDGET_BYTES)
 }
 
-fn max_active_requests() -> usize {
-    std::env::var("MACEVERY_MAX_ACTIVE_REQUESTS")
+fn configured_limit(name: &str, default: usize) -> usize {
+    std::env::var(name)
         .ok()
-        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|value| value.parse().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_MAX_ACTIVE_REQUESTS)
-}
-
-fn max_active_searches() -> usize {
-    std::env::var("MACEVERY_MAX_ACTIVE_SEARCHES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_MAX_ACTIVE_SEARCHES)
+        .unwrap_or(default)
 }
 
 fn try_acquire_request_slot(active: &AtomicUsize, limit: usize) -> bool {
-    loop {
-        let current = active.load(Ordering::Acquire);
-        if current >= limit {
-            return false;
-        }
-        if active
-            .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return true;
-        }
-    }
+    active
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < limit).then(|| n + 1)
+        })
+        .is_ok()
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1037,11 +1018,7 @@ fn authorization_value_matches(value: &str, expected: &str) -> bool {
 }
 
 fn split_target(target: &str) -> (&str, &str) {
-    if let Some((path, query)) = target.split_once('?') {
-        (path, query)
-    } else {
-        (target, "")
-    }
+    target.split_once('?').unwrap_or((target, ""))
 }
 
 fn parse_search_options(query: &str) -> Result<SearchOptions> {
@@ -1060,22 +1037,19 @@ fn parse_search_options(query: &str) -> Result<SearchOptions> {
         .map(|value| crate::unicode::fold_for_search(value.trim_start_matches('.')).into_owned())
         .filter(|value| !value.is_empty());
     let kind = params.get("kind").and_then(|value| FileKind::parse(value));
-    let path_only = params
-        .get("path")
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let fuzzy = params
-        .get("fuzzy")
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let enabled = |name| {
+        params
+            .get(name)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    };
 
     Ok(SearchOptions {
         query,
         limit,
         ext,
         kind,
-        path_only,
-        fuzzy,
+        path_only: enabled("path"),
+        fuzzy: enabled("fuzzy"),
         ..SearchOptions::default()
     })
 }
@@ -1128,58 +1102,10 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-fn search_results_json(results: &[SearchResult]) -> String {
-    let mut out = String::from("[");
-    for (index, result) in results.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"path\":\"{}\",\"basename\":\"{}\",\"kind\":\"{}\",\"size\":{},\"mtime\":{},\"score\":{}}}",
-            json_escape(&result.record.path),
-            json_escape(&result.record.basename),
-            result.record.kind.as_str(),
-            json_i64(result.record.size),
-            json_i64(result.record.mtime),
-            result.score
-        ));
-    }
-    out.push_str("]\n");
-    out
-}
-
-fn json_i64(value: Option<i64>) -> String {
-    value
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "null".to_string())
-}
-
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out
-}
-
-fn now_epoch() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     fn test_database(label: &str) -> (PathBuf, PathBuf) {
         let unique = SystemTime::now()
@@ -1823,6 +1749,30 @@ mod tests {
     }
 
     #[test]
+    fn contended_sqlite_search_reads_independently_and_rejects_stale_stamps() {
+        let (directory, path) = test_database("parallel-sqlite");
+        let mut state = ServiceState::load(path.clone(), BackendPreference::Sqlite).unwrap();
+        let Backend::Sqlite(db) = &state.backend else {
+            unreachable!()
+        };
+        let busy = db.lock().unwrap();
+        let opts = query("alpha");
+        assert_eq!(
+            state.search(&opts).unwrap(),
+            search::search(&busy, &opts).unwrap()
+        );
+        let writer = crate::sqlite::Connection::open_existing(&path).unwrap();
+        writer.execute_batch("UPDATE files SET size=123;").unwrap();
+        assert!(state.search(&opts).is_err());
+        drop(busy);
+        state.reload_if_changed().unwrap();
+        assert_eq!(state.search(&opts).unwrap()[0].record.size, Some(123));
+        drop(writer);
+        drop(state);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn sqlite_reuses_only_proven_totals_and_recovers_after_gaps() {
         let (directory, path) = test_database("sqlite-refresh");
         let mut state = ServiceState::load(path.clone(), BackendPreference::Sqlite).unwrap();
@@ -2074,18 +2024,46 @@ mod tests {
     #[test]
     fn search_slots_are_bounded_and_released_on_drop() {
         let slots = SearchSlots {
-            active: Arc::new(AtomicUsize::new(0)),
+            active: Mutex::new(0),
+            available: Condvar::new(),
             limit: 2,
             traffic: Arc::new(TrafficCounters::default()),
         };
-        let first = slots.try_acquire().unwrap();
-        let second = slots.try_acquire().unwrap();
-        assert!(slots.try_acquire().is_none());
+        let first = slots.acquire(Duration::ZERO).unwrap();
+        let second = slots.acquire(Duration::ZERO).unwrap();
+        assert!(slots.acquire(Duration::ZERO).is_none());
         drop(first);
-        let replacement = slots.try_acquire().unwrap();
+        let replacement = slots.acquire(Duration::ZERO).unwrap();
         drop(second);
         drop(replacement);
-        assert_eq!(slots.active.load(Ordering::Acquire), 0);
+        assert_eq!(*slots.active.lock().unwrap(), 0);
+        assert_eq!(slots.traffic.totals(), [0, 0, 0, 3, 3]);
+    }
+
+    #[test]
+    fn search_wait_has_a_deadline_and_release_wakes_a_waiter() {
+        let slots = SearchSlots {
+            active: Mutex::new(0),
+            available: Condvar::new(),
+            limit: 1,
+            traffic: Arc::new(TrafficCounters::default()),
+        };
+        let first = slots.acquire(Duration::ZERO).unwrap();
+        assert!(slots.acquire(Duration::from_millis(2)).is_none());
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let _guard = slots.acquire(Duration::from_secs(2)).unwrap();
+                assert_eq!(*slots.active.lock().unwrap(), 1);
+            });
+            drop(first);
+            waiter.join().unwrap();
+        });
+        let failed = std::panic::catch_unwind(|| {
+            let _guard = slots.acquire(Duration::ZERO).unwrap();
+            panic!("simulated search error");
+        });
+        assert!(failed.is_err());
+        assert_eq!(*slots.active.lock().unwrap(), 0);
         assert_eq!(slots.traffic.totals(), [0, 0, 0, 3, 3]);
     }
 

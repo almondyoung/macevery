@@ -1,6 +1,7 @@
 use crate::config::{default_db_path, default_excludes, expand_tilde, runtime_excludes};
 use crate::db::Database;
 use crate::error::{MacEveryError, Result};
+use crate::json::{json_escape, json_number, json_string_array, search_json};
 use crate::macos;
 use crate::model::{BootstrapStatus, FileKind, IndexStats, SearchOptions, SearchResult};
 use crate::scanner::{index_paths, IndexRequest};
@@ -123,7 +124,7 @@ fn cmd_search(args: Vec<String>) -> Result<()> {
     let db = Database::open(default_db_path())?;
     let results = search::search(&db, &options)?;
     if json {
-        print_search_json(&results);
+        println!("{:#}", search_json(&results));
     } else {
         print_search_table(&results);
     }
@@ -465,24 +466,6 @@ fn print_search_table(results: &[SearchResult]) {
     }
 }
 
-fn print_search_json(results: &[SearchResult]) {
-    println!("[");
-    for (index, result) in results.iter().enumerate() {
-        let comma = if index + 1 == results.len() { "" } else { "," };
-        println!(
-            "  {{\"path\":\"{}\",\"basename\":\"{}\",\"kind\":\"{}\",\"size\":{},\"mtime\":{},\"score\":{}}}{}",
-            json_escape(&result.record.path),
-            json_escape(&result.record.basename),
-            result.record.kind.as_str(),
-            json_i64(result.record.size),
-            json_i64(result.record.mtime),
-            result.score,
-            comma
-        );
-    }
-    println!("]");
-}
-
 // Keep the original JSON contracts unchanged unless an editor needs the policy.
 fn exclude_policy_json(db_path: &str, requested: bool) -> String {
     if !requested {
@@ -507,7 +490,7 @@ fn print_status_json(stats: &IndexStats, with_defaults: bool) {
         stats.apps,
         stats.symlinks,
         stats.others,
-        json_i64(stats.last_indexed_at),
+        json_number(stats.last_indexed_at),
         json_string_array(&stats.roots),
         json_string_array(&stats.excludes),
         exclude_policy_json(&stats.db_path, with_defaults)
@@ -521,40 +504,9 @@ fn print_bootstrap_json(status: &BootstrapStatus, with_defaults: bool) {
         status.has_records,
         json_string_array(&status.roots),
         json_string_array(&status.excludes),
-        json_i64(status.last_indexed_at),
+        json_number(status.last_indexed_at),
         exclude_policy_json(&status.db_path, with_defaults)
     );
-}
-
-fn json_i64(value: Option<i64>) -> String {
-    value
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "null".to_string())
-}
-
-fn json_string_array(values: &[String]) -> String {
-    let inner = values
-        .iter()
-        .map(|value| format!("\"{}\"", json_escape(value)))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("[{inner}]")
-}
-
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out
 }
 
 fn sidecar_path(path: &std::path::Path, suffix: &str) -> PathBuf {

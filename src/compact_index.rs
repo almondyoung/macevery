@@ -1,7 +1,9 @@
 use crate::db::{Database, DbRecordRef, FileChange};
 use crate::error::{MacEveryError, Result};
 use crate::model::{FileKind, FileRecord, SearchOptions, SearchResult};
-use crate::search::{effective_limit, PathView, PreparedQuery, TopHits};
+use crate::search::{
+    effective_limit, rank_subsequence, PathView, PreparedQuery, TopHits, NAME_FUZZY, PATH_FUZZY,
+};
 use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -68,10 +70,104 @@ pub struct IndexMemoryBreakdown {
     pub live_metadata_escapes: usize,
 }
 
+impl IndexMemoryBreakdown {
+    pub(crate) fn capacity_bytes(&self) -> u64 {
+        [
+            self.record_capacity_bytes,
+            self.metadata_capacity_bytes,
+            self.string_capacity_bytes,
+            self.extension_capacity_bytes,
+            self.container_bytes,
+            self.prefix_string_bytes,
+            self.prefix_entry_capacity_bytes,
+            self.prefix_lookup_capacity_bytes,
+        ]
+        .into_iter()
+        .fold(0u64, |sum, bytes| sum.saturating_add(bytes as u64))
+    }
+}
+
+// One bit per physical slot in each column. The first 16 columns index
+// the first two basename bytes. The rest are a transposed Bloom filter:
+// a missing trigram rules a row out, a collision only costs a rank check.
+struct Candidates {
+    prefix: [u64; 16],
+    grams: [u64; 64],
+    live: u64,
+}
+
+fn trigrams(text: &str) -> u64 {
+    text.as_bytes().windows(3).fold(0, |mask, bytes| {
+        let n = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+        mask | 1 << (n.wrapping_mul(0x9e3779b1) >> 26)
+    })
+}
+
+fn name_head(text: &str) -> u16 {
+    let b = text.as_bytes();
+    u16::from_le_bytes([
+        b.first().copied().unwrap_or(0),
+        b.get(1).copied().unwrap_or(0),
+    ])
+}
+
+impl Candidates {
+    fn update(&mut self, bit: u64, name: &str, path: &str, replace: bool) {
+        if replace {
+            for mask in self.prefix.iter_mut().chain(&mut self.grams) {
+                *mask &= !bit;
+            }
+        }
+        let head = name_head(name);
+        for (i, column) in self.prefix.iter_mut().enumerate() {
+            if head & (1 << i) != 0 {
+                *column |= bit;
+            }
+        }
+        let mut grams = trigrams(path);
+        if !path.ends_with(name) {
+            grams |= trigrams(name);
+        }
+        while grams != 0 {
+            self.grams[grams.trailing_zeros() as usize] |= bit;
+            grams &= grams - 1;
+        }
+        self.live |= bit;
+    }
+
+    fn matching(&self, head: u16, bits: usize, prefix_pass: bool) -> u64 {
+        let mut prefix = self.live;
+        for (i, column) in self.prefix[..bits].iter().enumerate() {
+            prefix &= if head & (1 << i) == 0 {
+                !column
+            } else {
+                *column
+            };
+            if prefix == 0 {
+                break;
+            }
+        }
+        if prefix_pass {
+            prefix
+        } else {
+            self.live & !prefix
+        }
+    }
+
+    fn containing(&self, mut rows: u64, mut grams: u64) -> u64 {
+        while rows != 0 && grams != 0 {
+            rows &= self.grams[grams.trailing_zeros() as usize];
+            grams &= grams - 1;
+        }
+        rows
+    }
+}
+
 /// Searchable fields remain borrowed from bounded arenas; only final hits are decoded.
 pub struct CompactIndex {
     arenas: Vec<String>,
     records: Vec<Vec<CompactRecord>>,
+    candidates: Vec<Candidates>,
     metadata: Vec<MetadataBlock>,
     extensions: Vec<Box<str>>,
     prefixes: PrefixPool,
@@ -88,6 +184,7 @@ impl Default for CompactIndex {
         Self {
             arenas: Vec::new(),
             records: Vec::new(),
+            candidates: Vec::new(),
             metadata: Vec::new(),
             extensions: Vec::new(),
             prefixes: PrefixPool::new(PREFIX_POOL_BYTES),
@@ -608,11 +705,7 @@ struct RowText<'a> {
 impl<'a> RowText<'a> {
     fn new(record: &DbRecordRef<'a>) -> Result<Self> {
         // Match all_records for NULL/empty and context-sensitive Unicode lowercase + NFC.
-        let lowered = record
-            .path_lower
-            .filter(|value| !value.is_empty())
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| crate::unicode::fold_for_search(record.path));
+        let lowered = record.lowered_path();
         let fields = [
             lowered.as_ref(),
             record.path,
@@ -1011,6 +1104,12 @@ impl CompactIndex {
                     let packed = self.pack_record(&borrowed, &text, ext, None)?;
                     if let Some(slot) = plan.slot {
                         self.update_metadata(slot, &borrowed)?;
+                        self.candidates[slot / 64].update(
+                            1 << (slot % 64),
+                            record.basename_lower.as_str(),
+                            &text.lowered,
+                            true,
+                        );
                         *self.record_at_mut(slot) = packed;
                     } else {
                         self.append(packed, metadata_input(&borrowed))?;
@@ -1018,10 +1117,15 @@ impl CompactIndex {
                 } else {
                     let slot = plan.slot.unwrap();
                     self.update_metadata(slot, &borrowed)?;
+                    if !self.record_at(slot).is_live() {
+                        // Same text, so a revived ID still owns its old bits.
+                        self.candidates[slot / 64].live |= 1 << (slot % 64);
+                    }
                     self.record_at_mut(slot).update_metadata(&borrowed, ext);
                 }
             } else if let Some(slot) = plan.slot {
                 self.record_at_mut(slot).present |= TOMBSTONE;
+                self.candidates[slot / 64].live &= !(1 << (slot % 64));
             }
         }
         self.len = next_len;
@@ -1181,6 +1285,27 @@ impl CompactIndex {
             self.metadata.push(MetadataBlock::new(block.capacity())?);
             self.records.push(block);
         }
+        let bit = self.physical_len % 64;
+        if bit == 0 {
+            if self.candidates.len() == self.candidates.capacity() {
+                let additional = (self.candidates.len() / 8).max(4);
+                self.candidates
+                    .try_reserve_exact(additional)
+                    .map_err(|_| index_too_large())?;
+            }
+            self.candidates.push(Candidates {
+                prefix: [0; 16],
+                grams: [0; 64],
+                live: 0,
+            });
+        }
+        let arena = &self.arenas[packed.arena as usize];
+        let field = |s: Slice| &arena[s.start as usize..s.end() as usize];
+        let name = field(self.basename_lower_slice(&packed));
+        self.candidates
+            .last_mut()
+            .unwrap()
+            .update(1 << bit, name, field(packed.path_lower), false);
         self.metadata.last_mut().unwrap().push(metadata)?;
         self.records.last_mut().unwrap().push(packed);
         self.len = self.len.checked_add(1).ok_or_else(index_too_large)?;
@@ -1225,19 +1350,7 @@ impl CompactIndex {
 
     /// Allocated container/payload capacity; excludes allocator and SQLite overhead, not RSS.
     pub fn memory_usage_bytes(&self) -> u64 {
-        let usage = self.memory_breakdown();
-        [
-            usage.record_capacity_bytes,
-            usage.metadata_capacity_bytes,
-            usage.string_capacity_bytes,
-            usage.extension_capacity_bytes,
-            usage.container_bytes,
-            usage.prefix_string_bytes,
-            usage.prefix_entry_capacity_bytes,
-            usage.prefix_lookup_capacity_bytes,
-        ]
-        .into_iter()
-        .fold(0u64, |sum, bytes| sum.saturating_add(bytes as u64))
+        self.memory_breakdown().capacity_bytes()
     }
 
     /// Read-only allocation accounting; resident/compressed pages are an OS metric.
@@ -1261,6 +1374,7 @@ impl CompactIndex {
             prefix_lookup_capacity_bytes: self.prefixes.slots.capacity() * size_of::<u32>(),
             prefix_entries: self.prefixes.values.len(),
             container_bytes: size_of::<Self>()
+                + self.candidates.capacity() * size_of::<Candidates>()
                 + self.arenas.capacity() * size_of::<String>()
                 + self.records.capacity() * size_of::<Vec<CompactRecord>>()
                 + self.metadata.capacity() * size_of::<MetadataBlock>()
@@ -1283,56 +1397,65 @@ impl CompactIndex {
         let options = options.normalized();
         let query = PreparedQuery::new(&options);
         let mut hits = TopHits::new(effective_limit(options.limit));
-        for (index, (record, metadata, row)) in self
-            .records
-            .iter()
-            .zip(&self.metadata)
-            .flat_map(|(records, metadata)| {
-                records
-                    .iter()
-                    .enumerate()
-                    .map(move |(row, record)| (record, metadata, row))
-            })
-            .enumerate()
-        {
-            if !record.is_live() {
-                continue;
+        let (head, bits) = query
+            .basename_prefix()
+            .map_or((0, 0), |name| (name_head(name), name.len().min(2) * 8));
+        let grams = query
+            .required_literals()
+            .fold(0, |mask, text| mask | trigrams(text));
+        let fuzzy = query.plain_fuzzy();
+        let literal = fuzzy.map_or(0, trigrams);
+        // The two passes are disjoint. Only an unvisited non-prefix basename
+        // remains after pass one, with score >= 250 even for fuzzy queries.
+        for prefix_pass in [true, false] {
+            for (block, candidates) in self.candidates.iter().enumerate() {
+                let prefix = candidates.matching(head, bits, prefix_pass);
+                let mut rows = candidates.containing(prefix, grams);
+                // Failed literal checks still admit fuzzy matches. Once the heap is
+                // strictly better than their floor, even a tie is impossible.
+                let possible = candidates.containing(rows, literal);
+                if literal != 0 && hits.is_complete_below(NAME_FUZZY) {
+                    rows = possible;
+                }
+                let skip_path = literal != 0 && hits.is_complete_below(PATH_FUZZY);
+                while rows != 0 {
+                    let bit = rows.trailing_zeros();
+                    let index = block * 64 + bit as usize;
+                    rows &= rows - 1;
+                    let record = self.record_at(index);
+                    let mtime = self.optional_metadata(index, record, 1);
+                    let ext = if query.needs_extension() {
+                        self.ext(record)
+                    } else {
+                        None
+                    };
+                    if !query.matches_metadata(&record.kind, mtime, ext) {
+                        continue;
+                    }
+                    let path = if query.needs_text() {
+                        self.get(record, record.path_lower)
+                    } else {
+                        ""
+                    };
+                    let name = if query.needs_basename() {
+                        self.get(record, self.basename_lower_slice(record))
+                    } else {
+                        ""
+                    };
+                    let len = record.path.len as usize;
+                    let score = if let Some(token) = fuzzy.filter(|_| possible & (1 << bit) == 0) {
+                        rank_subsequence(name, if skip_path { "" } else { path }, token)
+                            .map(|v| v + len.min(500) as i64)
+                    } else {
+                        query.rank_lowered(path, name, len, mtime)
+                    };
+                    if let Some(score) = score {
+                        hits.consider(index, score, mtime, len, || self.path_view(record));
+                    }
+                }
             }
-            let mtime = (record.present & (1 << 1) != 0).then(|| metadata.value(row, 1));
-            let ext = if query.needs_extension() {
-                self.ext(record)
-            } else {
-                None
-            };
-            if !query.matches_metadata(&record.kind, mtime, ext) {
-                continue;
-            }
-            // One arena lookup, two lowercase slices at most. Original basename
-            // is never needed for ranking; original path is lazy for losing hits.
-            let arena = &self.arenas[record.arena as usize];
-            let get = |slice: Slice| {
-                &arena[slice.start as usize..slice.start as usize + slice.len as usize]
-            };
-            let path = if query.needs_text() {
-                get(record.path_lower)
-            } else {
-                ""
-            };
-            let basename = if query.needs_basename() {
-                get(self.basename_lower_slice(record))
-            } else {
-                ""
-            };
-            if let Some(score) = query.rank_lowered(path, basename, record.path.len as usize, mtime)
-            {
-                hits.consider(index, score, mtime, record.path.len as usize, || {
-                    let prefix = self.prefixes.get(record.prefix);
-                    let suffix = get(Slice {
-                        start: record.path.start,
-                        len: record.path.len - prefix.len() as u32,
-                    });
-                    PathView::new(prefix, suffix)
-                });
+            if bits == 0 || hits.is_complete_below(250) {
+                break;
             }
         }
         hits.finish()
@@ -1756,6 +1879,103 @@ mod tests {
             push_record(&mut builder, record);
         }
         builder.index
+    }
+
+    #[test]
+    fn masks_keep_late_winners_at_word_boundaries_and_rescore_collisions() {
+        let mut records: Vec<_> = (0..321)
+            .map(|id| {
+                let name = match id {
+                    63 | 127 => "d---c---m---n---t",
+                    64 => "Café-📷-测试.rs",
+                    65 => "dcmnt",
+                    128 => "a\0b-road",
+                    191 => "code",
+                    192 => "xcode",
+                    320 => "d-c-m-n-t",
+                    _ => "document-📷-报告.txt",
+                };
+                let mut r =
+                    FileRecord::new(format!("/library/d-c-m-n-t/{id}/{name}"), FileKind::File, 1);
+                r.id = id;
+                r.mtime = Some(id);
+                r
+            })
+            .collect();
+        records[255].basename_lower = "unrelated-visible-name".into();
+        records[256].path_lower = "other/path/with/independent".into();
+        records[257].path_lower = "abc".repeat(200) + "/dcmnt";
+        // Every one of these rows passes any trigram mask. Only the original
+        // ranker can tell a real hit from a collision.
+        let saturated = (0..500).map(|n| format!("token{n:03}")).collect::<String>();
+        assert_eq!(trigrams(&saturated), u64::MAX);
+        records[319].path_lower = saturated;
+
+        let mut builder = IndexBuilder::new(8192, 17);
+        for r in &records {
+            push_record(&mut builder, r);
+        }
+        let mut index = builder.index;
+        let check = |index: &CompactIndex, input: &[FileRecord]| {
+            for text in [
+                "c",
+                "co",
+                "code",
+                "a\0b",
+                "dcmnt",
+                "~dcmnt",
+                "~dcmnt ext:txt",
+                "~dcmnt path:library",
+                "~档报",
+                "~📷报",
+                "~测试",
+                "Cafe\u{301}",
+                "*é*测*",
+                "unrelated-visible-name",
+                "independent 报告",
+                "doc*ent* part:library",
+                "library !path:dcmnt",
+                "no-match-here",
+                "path:token491",
+                "token007token008",
+            ] {
+                for limit in [1, 3, 64, 300, usize::MAX] {
+                    let opts = SearchOptions {
+                        query: text.into(),
+                        limit,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        index.search(&opts),
+                        crate::search::test_reference::search_records(input, &opts),
+                        "{opts:?}"
+                    );
+                }
+            }
+        };
+        check(&index, &records);
+        let edits = |delete: bool| {
+            [63, 64, 65, 191, 192, 255, 256, 320].map(|i| FileChange {
+                id: i as i64,
+                record: (!delete).then(|| records[i].clone()),
+            })
+        };
+        let deleted = edits(true);
+        assert_eq!(
+            index.apply_changes(&deleted).unwrap(),
+            ApplyOutcome::Applied
+        );
+        let live = records
+            .iter()
+            .filter(|r| !deleted.iter().any(|d| r.id == d.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        check(&index, &live);
+        assert_eq!(
+            index.apply_changes(&edits(false)).unwrap(),
+            ApplyOutcome::Applied
+        );
+        check(&index, &records);
     }
 
     #[test]

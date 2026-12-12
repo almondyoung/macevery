@@ -1,6 +1,7 @@
 use crate::config::{default_db_path, default_excludes};
 use crate::db::Database;
 use crate::error::{MacEveryError, Result};
+use crate::json::{json_escape, json_number};
 use crate::model::SearchOptions;
 use crate::scanner::{index_paths, IndexRequest};
 use crate::search;
@@ -189,11 +190,11 @@ fn print_text(report: &BenchReport) {
 
 fn print_json(report: &BenchReport) {
     print!(
-        "{{\"entries\":{},\"db_size_bytes\":{},\"indexed_entries\":{},\"index_time_ms\":{},\"query_p50_ms\":{:.3},\"query_p95_ms\":{:.3},\"query_p99_ms\":{:.3},\"queries\":[",
+        "{{\"entries\":{},\"db_size_bytes\":{},\"indexed_entries\":{},\"index_time_ms\":{:.3},\"query_p50_ms\":{:.3},\"query_p95_ms\":{:.3},\"query_p99_ms\":{:.3},\"queries\":[",
         report.entries,
         report.db_size_bytes,
-        json_u64(report.indexed_entries),
-        json_f64(report.index_time_ms),
+        json_number(report.indexed_entries),
+        json_number(report.index_time_ms),
         report.p50_ms,
         report.p95_ms,
         report.p99_ms
@@ -220,34 +221,6 @@ fn slowest_queries(report: &BenchReport) -> Vec<&QueryBench> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     queries
-}
-
-fn json_u64(value: Option<u64>) -> String {
-    value
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "null".to_string())
-}
-
-fn json_f64(value: Option<f64>) -> String {
-    value
-        .map(|value| format!("{value:.3}"))
-        .unwrap_or_else(|| "null".to_string())
-}
-
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out
 }
 
 fn format_bytes(bytes: u64) -> String {

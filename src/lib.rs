@@ -4,6 +4,7 @@ pub mod compact_index;
 pub mod config;
 pub mod db;
 pub mod error;
+mod json;
 pub mod macos;
 pub mod model;
 pub mod process_lifetime;

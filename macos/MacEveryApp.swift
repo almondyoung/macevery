@@ -929,7 +929,7 @@ final class SearchViewModel: ObservableObject {
         cli: MacEveryCLI = MacEveryCLI(),
         searchSession: URLSession = .shared,
         managesChildProcesses: Bool = true,
-        searchDebounceDelay: TimeInterval = 0.12,
+        searchDebounceDelay: TimeInterval = 0.04,
         startupCountsTimeout: TimeInterval = 60,
         serviceStatusRetryDelay: TimeInterval = 0.5,
         childStopTimeout: TimeInterval = 3
@@ -1665,16 +1665,18 @@ final class SearchViewModel: ObservableObject {
 
         let item = DispatchWorkItem { [weak self] in
             guard let self, generation == self.searchGeneration else { return }
-            self.performSearch(trimmed, generation: generation)
+            self.startSearchServiceIfNeeded()
+            self.performServiceSearch(trimmed, generation: generation)
         }
         pendingSearch = item
         DispatchQueue.main.asyncAfter(deadline: .now() + searchDebounceDelay, execute: item)
     }
 
-    private func performSearch(_ query: String, generation: Int) {
-        guard generation == searchGeneration else { return }
-        startSearchServiceIfNeeded()
-        performServiceSearch(query, generation: generation)
+    private func publishResults(_ decoded: [SearchResult], backend: String? = nil) {
+        results = sortedResults(decoded)
+        selectedPath = results.first?.path
+        message = "\(decoded.count) results" + (backend.map { " • \($0)" } ?? "")
+        isSearching = false
     }
 
     private func performServiceSearch(_ query: String, generation: Int, busyAttempt: Int = 0) {
@@ -1748,12 +1750,7 @@ final class SearchViewModel: ObservableObject {
                     self.performCLISearch(query, generation: generation)
                     return
                 }
-                self.isSearching = false
-                let sorted = self.sortedResults(decoded)
-                self.results = sorted
-                self.selectedPath = sorted.first?.path
-                let backend = self.serviceStatus?.backendLabel ?? "service"
-                self.message = "\(decoded.count) results • \(backend)"
+                self.publishResults(decoded, backend: self.serviceStatus?.backendLabel ?? "service")
             }
         }
         activeSearchTask = task
@@ -1790,19 +1787,13 @@ final class SearchViewModel: ObservableObject {
             DispatchQueue.main.async {
                 guard generation == self.searchGeneration, !cancellation.isCancelled else { return }
                 self.activeCLICancellation = nil
-                self.isSearching = false
-                guard output.exitCode == 0 else {
-                    self.message = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return
-                }
                 guard let decoded else {
-                    self.message = "Search decode failed"
+                    self.isSearching = false
+                    self.message = output.exitCode == 0 ? "Search decode failed"
+                        : output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     return
                 }
-                let sorted = self.sortedResults(decoded)
-                self.results = sorted
-                self.selectedPath = sorted.first?.path
-                self.message = "\(decoded.count) results"
+                self.publishResults(decoded)
             }
         }
     }

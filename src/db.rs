@@ -3,6 +3,7 @@ use crate::model::{
     BootstrapStatus, FileKind, FileRecord, IndexStats, PathFilter, PathFilterMode, SearchOptions,
 };
 use crate::sqlite::{Connection, Statement, Step};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -344,6 +345,40 @@ pub struct DbRecordRef<'a> {
     pub indexed_at: i64,
 }
 
+impl<'a> DbRecordRef<'a> {
+    pub(crate) fn lowered_path(&self) -> Cow<'a, str> {
+        self.path_lower
+            .filter(|s| !s.is_empty())
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| crate::unicode::fold_for_search(self.path))
+    }
+
+    pub(crate) fn into_record(self, path_lower: String) -> FileRecord {
+        FileRecord {
+            id: self.id,
+            path: self.path.to_owned(),
+            path_lower,
+            basename: self.basename.to_owned(),
+            basename_lower: self.basename_lower.to_owned(),
+            ext_lower: self.ext_lower.map(ToOwned::to_owned),
+            kind: self.kind,
+            size: self.size,
+            mtime: self.mtime,
+            ctime: self.ctime,
+            dev: self.dev,
+            inode: self.inode,
+            indexed_at: self.indexed_at,
+        }
+    }
+}
+
+impl From<DbRecordRef<'_>> for FileRecord {
+    fn from(row: DbRecordRef<'_>) -> Self {
+        let path = row.lowered_path().into_owned();
+        row.into_record(path)
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct CompactFilePin {
     identity: DatabaseFileIdentity,
@@ -664,7 +699,7 @@ impl Database {
                     // Both rows remain borrowed only until the next pair of
                     // steps. This checks all FileRecord fields without a Vec
                     // or result/path materialization proportional to the index.
-                    if row_to_record_ref(&source)? != row_to_record_ref(&copied)? {
+                    if row_to_record_ref(&source) != row_to_record_ref(&copied) {
                         return Err(MacEveryError::Sqlite(format!(
                             "compacted records differ at ordinal {records}; output retained"
                         )));
@@ -1165,7 +1200,7 @@ impl Database {
                         return fallback("byte_limit");
                     }
                     payload_bytes = total;
-                    Some(row_to_record(&rows)?)
+                    Some(row_to_record_ref(&rows).into())
                 }
                 Step::Done => None,
             };
@@ -1547,45 +1582,38 @@ impl Database {
         let mut clauses = Vec::new();
         let mut bindings: Vec<Binding> = Vec::new();
 
-        if !options.ext_filters.is_empty() {
-            clauses.push(format!(
-                "ext_lower IN ({})",
-                placeholders(options.ext_filters.len())
-            ));
-            for ext in &options.ext_filters {
-                bindings.push(Binding::Text(
+        for (values, excluded) in [
+            (&options.ext_filters, false),
+            (&options.excluded_ext_filters, true),
+        ] {
+            if values.is_empty() {
+                continue;
+            }
+            let slots = placeholders(values.len());
+            clauses.push(if excluded {
+                format!("(ext_lower IS NULL OR ext_lower NOT IN ({slots}))")
+            } else {
+                format!("ext_lower IN ({slots})")
+            });
+            bindings.extend(values.iter().map(|ext| {
+                Binding::Text(
                     crate::unicode::fold_for_search(ext.trim_start_matches('.')).into_owned(),
-                ));
-            }
+                )
+            }));
         }
-        if !options.excluded_ext_filters.is_empty() {
-            clauses.push(format!(
-                "(ext_lower IS NULL OR ext_lower NOT IN ({}))",
-                placeholders(options.excluded_ext_filters.len())
-            ));
-            for ext in &options.excluded_ext_filters {
-                bindings.push(Binding::Text(
-                    crate::unicode::fold_for_search(ext.trim_start_matches('.')).into_owned(),
-                ));
+        for (kinds, op) in [
+            (&options.kind_filters, "IN"),
+            (&options.excluded_kind_filters, "NOT IN"),
+        ] {
+            if kinds.is_empty() {
+                continue;
             }
-        }
-        if !options.kind_filters.is_empty() {
-            clauses.push(format!(
-                "kind IN ({})",
-                placeholders(options.kind_filters.len())
-            ));
-            for kind in &options.kind_filters {
-                bindings.push(Binding::Text(kind.as_str().to_string()));
-            }
-        }
-        if !options.excluded_kind_filters.is_empty() {
-            clauses.push(format!(
-                "kind NOT IN ({})",
-                placeholders(options.excluded_kind_filters.len())
-            ));
-            for kind in &options.excluded_kind_filters {
-                bindings.push(Binding::Text(kind.as_str().to_string()));
-            }
+            clauses.push(format!("kind {op} ({})", placeholders(kinds.len())));
+            bindings.extend(
+                kinds
+                    .iter()
+                    .map(|kind| Binding::Text(kind.as_str().to_string())),
+            );
         }
         for path_filter in &options.path_filters {
             clauses.push("path_lower LIKE ? ESCAPE '\\'".to_string());
@@ -1609,26 +1637,21 @@ impl Database {
             for token in &tokens {
                 let token_lower = crate::unicode::fold_for_search(token);
                 let is_glob = token.contains('*') || token.contains('?');
+                let needle = if is_glob {
+                    glob_to_like(&token_lower)
+                } else {
+                    format!("%{}%", escape_like(&token_lower))
+                };
                 if options.path_only {
                     clauses.push("path_lower LIKE ? ESCAPE '\\'".to_string());
-                    bindings.push(Binding::Text(if is_glob {
-                        glob_to_like(&token_lower)
-                    } else {
-                        format!("%{}%", escape_like(&token_lower))
-                    }));
                 } else {
                     clauses.push(
                         "(basename_lower LIKE ? ESCAPE '\\' OR path_lower LIKE ? ESCAPE '\\')"
                             .to_string(),
                     );
-                    let needle = if is_glob {
-                        glob_to_like(&token_lower)
-                    } else {
-                        format!("%{}%", escape_like(&token_lower))
-                    };
                     bindings.push(Binding::Text(needle.clone()));
-                    bindings.push(Binding::Text(needle));
                 }
+                bindings.push(Binding::Text(needle));
             }
         }
 
@@ -1649,7 +1672,7 @@ impl Database {
 
         let mut records = Vec::new();
         while let Step::Row = stmt.step()? {
-            records.push(row_to_record(&stmt)?);
+            records.push(row_to_record_ref(&stmt).into());
         }
         Ok(records)
     }
@@ -1667,14 +1690,7 @@ impl Database {
     where
         F: FnMut(FileRecord) -> Result<()>,
     {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, path_lower, basename, basename_lower, ext_lower, kind, size, mtime, ctime, dev, inode, indexed_at
-             FROM files ORDER BY id;",
-        )?;
-        while let Step::Row = stmt.step()? {
-            visit(row_to_record(&stmt)?)?;
-        }
-        Ok(())
+        self.for_each_record_ref(|row| visit(row.into()))
     }
 
     pub fn for_each_record_ref<F>(&self, mut visit: F) -> Result<()>
@@ -1686,7 +1702,64 @@ impl Database {
              FROM files ORDER BY id;",
         )?;
         while let Step::Row = stmt.step()? {
-            visit(row_to_record_ref(&stmt)?)?;
+            visit(row_to_record_ref(&stmt))?;
+        }
+        Ok(())
+    }
+
+    /// Keep a small set of matching rowids, then fetch in table order. For
+    /// broad matches stream the same predicate over the table instead of
+    /// seeking from index to table for each row. Neither path truncates.
+    fn search_candidates(
+        &self,
+        index: &str,
+        filter: &str,
+        params: &[&str],
+        visit: &mut impl FnMut(DbRecordRef<'_>) -> Result<()>,
+    ) -> Result<()> {
+        const FIELDS: &str = "id, path, path_lower, basename, basename_lower, ext_lower, kind, size, mtime, ctime, dev, inode, indexed_at";
+        const MAX_IDS: usize = 16_384;
+        let prepare = |sql: &str| {
+            let mut stmt = self.conn.prepare(sql)?;
+            for (i, value) in params.iter().enumerate() {
+                stmt.bind_text(i as i32 + 1, Some(value))?;
+            }
+            Ok::<_, MacEveryError>(stmt)
+        };
+        let mut probe = prepare(&format!(
+            "SELECT id FROM files INDEXED BY {index} WHERE {filter}"
+        ))?;
+        let mut ids = Vec::new();
+        while let Step::Row = probe.step()? {
+            if ids.len() == MAX_IDS {
+                let mut scan = prepare(&format!(
+                    "SELECT {FIELDS} FROM files NOT INDEXED WHERE {filter}"
+                ))?;
+                while let Step::Row = scan.step()? {
+                    visit(row_to_record_ref(&scan))?;
+                }
+                return Ok(());
+            }
+            ids.push(
+                probe
+                    .column_i64(0)
+                    .ok_or_else(|| MacEveryError::Sqlite("bad search row id".into()))?,
+            );
+        }
+
+        ids.sort_unstable();
+        let mut full = self
+            .conn
+            .prepare(&format!("SELECT {FIELDS} FROM files WHERE id=?1"))?;
+        for id in ids {
+            full.reset()?;
+            full.bind_i64(1, Some(id))?;
+            if !matches!(full.step()?, Step::Row) {
+                return Err(MacEveryError::Sqlite(
+                    "candidate disappeared from search snapshot".into(),
+                ));
+            }
+            visit(row_to_record_ref(&full))?;
         }
         Ok(())
     }
@@ -1711,15 +1784,12 @@ impl Database {
             } else {
                 "basename_lower >= ?1 COLLATE BINARY AND basename_lower < ?2 COLLATE BINARY"
             };
-            let mut stmt = self.conn.prepare(&format!(
-                "SELECT id, path, path_lower, basename, basename_lower, ext_lower, kind, size, mtime, ctime, dev, inode, indexed_at
-                 FROM files WHERE {bounds};"
-            ))?;
-            stmt.bind_text(1, Some(lower))?;
-            stmt.bind_text(2, Some(upper))?;
-            while let Step::Row = stmt.step()? {
-                visit(row_to_record_ref(&stmt)?)?;
-            }
+            self.search_candidates(
+                "idx_files_basename_lower",
+                bounds,
+                &[lower, upper],
+                &mut visit,
+            )?;
         }
         Ok(())
     }
@@ -1732,16 +1802,12 @@ impl Database {
     where
         F: FnMut(DbRecordRef<'_>) -> Result<()>,
     {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, path_lower, basename, basename_lower, ext_lower, kind, size, mtime, ctime, dev, inode, indexed_at
-             FROM files INDEXED BY idx_files_basename_lower
-             WHERE instr(CAST(basename_lower AS BLOB), CAST(?1 AS BLOB)) > 0;",
-        )?;
-        stmt.bind_text(1, Some(literal))?;
-        while let Step::Row = stmt.step()? {
-            visit(row_to_record_ref(&stmt)?)?;
-        }
-        Ok(())
+        self.search_candidates(
+            "idx_files_basename_lower",
+            "instr(CAST(basename_lower AS BLOB), CAST(?1 AS BLOB)) > 0",
+            &[literal],
+            &mut visit,
+        )
     }
 
     /// Complete positive-extension candidates, with disjoint storage classes.
@@ -1782,7 +1848,7 @@ impl Database {
                 stmt.bind_text(index as i32 + 1, Some(value))?;
             }
             while let Step::Row = stmt.step()? {
-                visit(row_to_record_ref(&stmt)?)?;
+                visit(row_to_record_ref(&stmt))?;
             }
         }
         Ok(true)
@@ -1802,29 +1868,17 @@ impl Database {
         F: FnMut(DbRecordRef<'_>) -> Result<()>,
     {
         self.conn.register_path_literal_filter()?;
-        let mut paths = self.conn.prepare(
-            "SELECT id FROM files INDEXED BY idx_files_path_lower
-             WHERE macevery_path_may_contain(path_lower,?1);",
-        )?;
-        paths.bind_text(1, Some(literal))?;
-        let mut full = self.conn.prepare(
-            "SELECT id, path, path_lower, basename, basename_lower, ext_lower, kind, size, mtime, ctime, dev, inode, indexed_at
-             FROM files WHERE id=?1;",
-        )?;
-        while let Step::Row = paths.step()? {
-            full.reset()?;
-            full.bind_i64(1, paths.column_i64(0))?;
-            if !matches!(full.step()?, Step::Row) {
-                return Err(MacEveryError::Sqlite(
-                    "path-index candidate disappeared from search snapshot".into(),
-                ));
-            }
-            let row = row_to_record_ref(&full)?;
-            if !skip_basename_literal || !row.basename_lower.contains(literal) {
-                visit(row)?;
-            }
-        }
-        Ok(())
+        self.search_candidates(
+            "idx_files_path_lower",
+            "macevery_path_may_contain(path_lower,?1)",
+            &[literal],
+            &mut |row| {
+                if !skip_basename_literal || !row.basename_lower.contains(literal) {
+                    visit(row)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Read the startup decision without counting indexed files. The first
@@ -2108,8 +2162,8 @@ fn row_text_payload_bytes(stmt: &crate::sqlite::Statement<'_>) -> usize {
     .fold(0usize, usize::saturating_add)
 }
 
-fn row_to_record_ref<'a>(stmt: &'a crate::sqlite::Statement<'_>) -> Result<DbRecordRef<'a>> {
-    Ok(DbRecordRef {
+fn row_to_record_ref<'a>(stmt: &'a crate::sqlite::Statement<'_>) -> DbRecordRef<'a> {
+    DbRecordRef {
         id: stmt.column_i64(0).unwrap_or(0),
         path: stmt.column_str(1).unwrap_or_default(),
         path_lower: stmt.column_str(2).filter(|value| !value.is_empty()),
@@ -2126,7 +2180,7 @@ fn row_to_record_ref<'a>(stmt: &'a crate::sqlite::Statement<'_>) -> Result<DbRec
         dev: stmt.column_i64(10),
         inode: stmt.column_i64(11),
         indexed_at: stmt.column_i64(12).unwrap_or(0),
-    })
+    }
 }
 
 fn expect_done(step: Step) -> Result<()> {
@@ -2136,33 +2190,6 @@ fn expect_done(step: Step) -> Result<()> {
             "statement unexpectedly returned a row".to_string(),
         )),
     }
-}
-
-fn row_to_record(stmt: &crate::sqlite::Statement<'_>) -> Result<FileRecord> {
-    let kind = stmt
-        .column_str(6)
-        .and_then(FileKind::parse)
-        .unwrap_or(FileKind::Other);
-    let path = stmt.column_text(1).unwrap_or_default();
-    let path_lower = stmt
-        .column_text(2)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| crate::unicode::fold_for_search(&path).into_owned());
-    Ok(FileRecord {
-        id: stmt.column_i64(0).unwrap_or(0),
-        path_lower,
-        path,
-        basename: stmt.column_text(3).unwrap_or_default(),
-        basename_lower: stmt.column_text(4).unwrap_or_default(),
-        ext_lower: stmt.column_text(5),
-        kind,
-        size: stmt.column_i64(7),
-        mtime: stmt.column_i64(8),
-        ctime: stmt.column_i64(9),
-        dev: stmt.column_i64(10),
-        inode: stmt.column_i64(11),
-        indexed_at: stmt.column_i64(12).unwrap_or(0),
-    })
 }
 
 pub fn query_tokens(query: &str) -> Vec<String> {

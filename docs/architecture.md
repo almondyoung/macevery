@@ -26,9 +26,14 @@ MacEvery.app
 
 1. The GUI starts `macevery serve` on `127.0.0.1:17649`.
 2. The service loads a packed snapshot for Fastest and Balanced. Low Memory
-   keeps a read-only SQLite connection. Auto selects a backend using the row
-   count and memory budget.
-3. GUI search requests call `/search?q=...&limit=...`.
+   shares one read-only SQLite connection and opens temporary readers on
+   contention. A temporary reader must verify the loaded database identity and
+   revision. Auto selects a backend using the row count and memory budget.
+3. After 40 ms without a new edit, the GUI calls `/search?q=...&limit=...`.
+   The service allows two searches and 64 HTTP connections by default. Busy
+   searches wait up to 25 ms outside the snapshot lock. Replies up to 256 KiB
+   release their search slot before socket I/O. Larger replies retain the slot
+   to bound the number of large buffers.
 4. On a new file revision the service refreshes the selected backend before
    searching. A replaced database must finish search-key migration first.
 5. Rust ranks candidates using deterministic rules:
@@ -37,6 +42,17 @@ MacEvery.app
 6. The GUI accepts only the current search generation and identifies rows by
    the original UTF-8 path bytes. A new search immediately clears the selection.
 
+Each 64-slot packed group has a live bitmap, 16 bitmaps for the first two
+lowered basename bytes and 64 hashed bitmap columns for three-byte substrings
+of the lowered path and basename. Updates publish together with the records.
+Missing required substrings exclude rows. Collisions still go through normal
+ranking. A plain single term can finish after the prefix pass only when the
+worst retained score is strictly below 250. Missing literal bytes never rule
+out a fuzzy subsequence on their own.
+
+SQLite prefix and literal searches collect up to 16,384 IDs in a read snapshot
+and fetch them in row order. A larger match set switches to a table scan with
+the same predicate before emitting any rows. No result limit is applied here.
 For SQLite, a continuous journal of up to 4,096 same-ID updates with no
 replacement victims proves that the previous row count is still valid.
 `sqlite_updates` advances the stamp while searches keep reading SQLite.

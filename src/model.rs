@@ -226,85 +226,93 @@ impl SearchOptions {
 
     pub fn normalized_at(&self, now: i64) -> Self {
         let mut out = self.clone();
-        let mut query_terms = Vec::new();
-        let mut ext_filters = self
+        for ext in out
             .ext_filters
-            .iter()
-            .map(|ext| crate::unicode::fold_for_search(ext).into_owned())
-            .collect::<Vec<_>>();
-        let mut excluded_ext_filters = self
-            .excluded_ext_filters
-            .iter()
-            .map(|ext| crate::unicode::fold_for_search(ext).into_owned())
-            .collect::<Vec<_>>();
-        let mut kind_filters = self.kind_filters.clone();
-        let mut excluded_kind_filters = self.excluded_kind_filters.clone();
-        let mut path_filters = self
+            .iter_mut()
+            .chain(&mut out.excluded_ext_filters)
+        {
+            *ext = crate::unicode::fold_for_search(ext).into_owned();
+        }
+        for filter in out
             .path_filters
-            .iter()
-            .map(|filter| PathFilter {
-                value: crate::unicode::fold_for_search(&filter.value).into_owned(),
-                mode: filter.mode.clone(),
-            })
-            .collect::<Vec<_>>();
-        let mut excluded_path_filters = self
-            .excluded_path_filters
-            .iter()
-            .map(|filter| PathFilter {
-                value: crate::unicode::fold_for_search(&filter.value).into_owned(),
-                mode: filter.mode.clone(),
-            })
-            .collect::<Vec<_>>();
-
+            .iter_mut()
+            .chain(&mut out.excluded_path_filters)
+        {
+            filter.value = crate::unicode::fold_for_search(&filter.value).into_owned();
+        }
         if let Some(ext) = &self.ext {
-            push_unique(&mut ext_filters, normalize_ext(ext));
+            push_unique(&mut out.ext_filters, normalize_ext(ext));
         }
         if let Some(kind) = &self.kind {
-            push_unique(&mut kind_filters, kind.clone());
+            push_unique(&mut out.kind_filters, kind.clone());
         }
 
-        for token in tokenize_query(&self.query) {
-            if token.is_empty() {
-                continue;
-            }
-
-            match parse_inline_filter(&token, now) {
-                InlineFilter::Ext(exts) => {
-                    for ext in exts {
-                        push_unique(&mut ext_filters, ext);
-                    }
-                }
-                InlineFilter::ExcludedExt(exts) => {
-                    for ext in exts {
-                        push_unique(&mut excluded_ext_filters, ext);
-                    }
-                }
-                InlineFilter::Kind(kinds) => {
-                    for kind in kinds {
-                        push_unique(&mut kind_filters, kind);
-                    }
-                }
-                InlineFilter::ExcludedKind(kinds) => {
-                    for kind in kinds {
-                        push_unique(&mut excluded_kind_filters, kind);
-                    }
-                }
-                InlineFilter::Path(path) => push_unique(&mut path_filters, path),
-                InlineFilter::ExcludedPath(path) => push_unique(&mut excluded_path_filters, path),
-                InlineFilter::ModifiedAfter(after) => out.modified_after = Some(after),
-                InlineFilter::ModifiedBefore(before) => out.modified_before = Some(before),
-                InlineFilter::None => query_terms.push(token.to_string()),
-            }
-        }
-
-        out.query = query_terms.join(" ");
-        out.ext_filters = ext_filters;
-        out.excluded_ext_filters = excluded_ext_filters;
-        out.kind_filters = kind_filters;
-        out.excluded_kind_filters = excluded_kind_filters;
-        out.path_filters = path_filters;
-        out.excluded_path_filters = excluded_path_filters;
+        let mut terms = tokenize_query(&self.query);
+        terms.retain(|token| !out.apply_filter(token, now));
+        out.query = terms.join(" ");
         out
+    }
+
+    /// Keep unknown filters and malformed values as ordinary search terms.
+    fn apply_filter(&mut self, token: &str, now: i64) -> bool {
+        let stripped = token.strip_prefix(['!', '-']);
+        let excluded = stripped.is_some();
+        let Some((key, raw)) = stripped.unwrap_or(token).split_once(':') else {
+            return false;
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            return false;
+        }
+        let parts = value
+            .split(['|', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mode = match key.to_lowercase().as_str() {
+            "ext" | "extension" => {
+                let dest = if excluded {
+                    &mut self.excluded_ext_filters
+                } else {
+                    &mut self.ext_filters
+                };
+                return add_filters(dest, parts.map(normalize_ext).filter(|s| !s.is_empty()));
+            }
+            "kind" | "type" => {
+                let dest = if excluded {
+                    &mut self.excluded_kind_filters
+                } else {
+                    &mut self.kind_filters
+                };
+                return add_filters(dest, parts.filter_map(FileKind::parse));
+            }
+            "mtime" | "modified" => {
+                let Some(time) = parse_relative_time(value, now) else {
+                    return false;
+                };
+                if excluded {
+                    self.modified_before = Some(time);
+                } else {
+                    self.modified_after = Some(time);
+                }
+                return true;
+            }
+            "path" | "in" => PathFilterMode::Contains,
+            "part" | "segment" | "component" | "parent" => PathFilterMode::Component,
+            _ => return false,
+        };
+        let dest = if excluded {
+            &mut self.excluded_path_filters
+        } else {
+            &mut self.path_filters
+        };
+        push_unique(
+            dest,
+            PathFilter {
+                value: crate::unicode::fold_for_search(value).into_owned(),
+                mode,
+            },
+        );
+        true
     }
 
     pub fn fuzzy_enabled(&self) -> bool {
@@ -325,83 +333,52 @@ impl SearchOptions {
     }
 }
 
-enum InlineFilter {
-    Ext(Vec<String>),
-    ExcludedExt(Vec<String>),
-    Kind(Vec<FileKind>),
-    ExcludedKind(Vec<FileKind>),
-    Path(PathFilter),
-    ExcludedPath(PathFilter),
-    ModifiedAfter(i64),
-    ModifiedBefore(i64),
-    None,
+fn add_filters<T: Eq>(dest: &mut Vec<T>, values: impl Iterator<Item = T>) -> bool {
+    let mut valid = false;
+    for value in values {
+        valid = true;
+        push_unique(dest, value);
+    }
+    valid
 }
 
-fn parse_inline_filter(token: &str, now: i64) -> InlineFilter {
-    let (negated, token) = if let Some(rest) = token.strip_prefix('!') {
-        (true, rest)
-    } else if let Some(rest) = token.strip_prefix('-') {
-        (true, rest)
-    } else {
-        (false, token)
-    };
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
 
-    let Some((key, value)) = token.split_once(':') else {
-        return InlineFilter::None;
-    };
-    let value = value.trim();
-    if value.is_empty() {
-        return InlineFilter::None;
-    }
-
-    match key.to_lowercase().as_str() {
-        "ext" | "extension" => match split_filter_values(value)
-            .into_iter()
-            .map(|value| normalize_ext(&value))
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>()
-        {
-            values if values.is_empty() => InlineFilter::None,
-            values if negated => InlineFilter::ExcludedExt(values),
-            values => InlineFilter::Ext(values),
-        },
-        "kind" | "type" => match split_filter_values(value)
-            .into_iter()
-            .filter_map(|value| FileKind::parse(&value))
-            .collect::<Vec<_>>()
-        {
-            values if values.is_empty() => InlineFilter::None,
-            values if negated => InlineFilter::ExcludedKind(values),
-            values => InlineFilter::Kind(values),
-        },
-        "path" | "in" => {
-            let filter = PathFilter {
-                value: crate::unicode::fold_for_search(value).into_owned(),
-                mode: PathFilterMode::Contains,
-            };
-            if negated {
-                InlineFilter::ExcludedPath(filter)
-            } else {
-                InlineFilter::Path(filter)
-            }
-        }
-        "part" | "segment" | "component" | "parent" => {
-            let filter = PathFilter {
-                value: crate::unicode::fold_for_search(value).into_owned(),
-                mode: PathFilterMode::Component,
-            };
-            if negated {
-                InlineFilter::ExcludedPath(filter)
-            } else {
-                InlineFilter::Path(filter)
-            }
-        }
-        "mtime" | "modified" => match parse_relative_time(value, now) {
-            Some(value) if negated => InlineFilter::ModifiedBefore(value),
-            Some(value) => InlineFilter::ModifiedAfter(value),
-            None => InlineFilter::None,
-        },
-        _ => InlineFilter::None,
+    #[test]
+    fn normalization_keeps_literals_and_consumes_duplicate_and_negated_filters() {
+        let opts = SearchOptions {
+            query: r#"needle ext:.RS,pdf ext:rs !ext:TXT -kind:directory kind:file|bad "part:My Dir" !path:CACHE mtime:2h -modified:1h kind:bad ext:... mtime:never unknown:x"#.into(),
+            ext_filters: vec!["RS".into()],
+            ..Default::default()
+        };
+        let normalized = opts.normalized_at(10_000);
+        assert_eq!(
+            normalized.query,
+            "needle kind:bad ext:... mtime:never unknown:x"
+        );
+        assert_eq!(normalized.ext_filters, ["rs", "pdf"]);
+        assert_eq!(normalized.excluded_ext_filters, ["txt"]);
+        assert_eq!(normalized.kind_filters, [FileKind::File]);
+        assert_eq!(normalized.excluded_kind_filters, [FileKind::Directory]);
+        assert_eq!(
+            normalized.path_filters,
+            [PathFilter {
+                value: "my dir".into(),
+                mode: PathFilterMode::Component
+            }]
+        );
+        assert_eq!(
+            normalized.excluded_path_filters,
+            [PathFilter {
+                value: "cache".into(),
+                mode: PathFilterMode::Contains
+            }]
+        );
+        assert_eq!(normalized.modified_after, Some(2800));
+        assert_eq!(normalized.modified_before, Some(6400));
+        assert_eq!(opts.ext_filters, ["RS"]);
     }
 }
 
@@ -440,15 +417,6 @@ fn tokenize_query(query: &str) -> Vec<String> {
     tokens
 }
 
-fn split_filter_values(value: &str) -> Vec<String> {
-    value
-        .split(['|', ','])
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
 pub(crate) fn normalize_ext(value: &str) -> String {
     crate::unicode::fold_for_search(value.trim().trim_start_matches('.')).into_owned()
 }
@@ -482,7 +450,7 @@ fn parse_relative_time(value: &str, now: i64) -> Option<i64> {
     Some(now.saturating_sub(count.saturating_mul(seconds)))
 }
 
-fn now_epoch() -> i64 {
+pub(crate) fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs() as i64)

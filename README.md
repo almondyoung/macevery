@@ -216,8 +216,10 @@ For `auto`, set `MACEVERY_MEMORY_BUDGET_MB` to override the default budget.
 
 Search computations are limited to two concurrent requests by default, separately
 from the connection limit. Set `MACEVERY_MAX_ACTIVE_SEARCHES` to override this.
-When search slots are busy, the service returns HTTP 503; the GUI retries only
-the latest query with bounded backoff.
+When both slots are busy, requests wait up to 25 ms for a slot before returning
+HTTP 503. The GUI waits 40 ms after typing and retries only the latest query
+with bounded backoff. Fastest and Balanced spend about 10 extra bytes per
+indexed slot on candidate filters. Results still use the full ranking rules.
 
 Benchmark the current index:
 

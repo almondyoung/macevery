@@ -1,7 +1,6 @@
 use crate::db::{Database, DbRecordRef};
 use crate::error::Result;
 use crate::model::{FileRecord, PathFilter, PathFilterMode, SearchOptions, SearchResult};
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -61,7 +60,7 @@ pub fn search(db: &Database, options: &SearchOptions) -> Result<Vec<SearchResult
                     return Ok(hits.finish());
                 }
             }
-            let union_literal = sqlite_required_literal(&query);
+            let union_literal = required_literal(&query);
             let basename_proof = sqlite_basename_literal(&query);
             if let Some(literal) = union_literal.or_else(|| basename_proof.map(|proof| proof.0)) {
                 let mut hits = OwnedTopHits::new(limit);
@@ -107,12 +106,8 @@ pub fn search(db: &Database, options: &SearchOptions) -> Result<Vec<SearchResult
 }
 
 fn sqlite_basename_prefix<'a>(query: &'a PreparedQuery<'_>) -> Option<(&'a str, String)> {
-    if query.options.path_only || query.terms.len() != 1 {
-        return None;
-    }
-    let term = &query.terms[0];
-    let lower = term.finder.value.as_str();
-    if term.glob.is_some() || lower.is_empty() || !lower.is_ascii() || lower.contains('\0') {
+    let lower = query.basename_prefix()?;
+    if !lower.is_ascii() || lower.contains('\0') {
         return None;
     }
     let mut upper = lower.as_bytes().to_vec();
@@ -151,7 +146,7 @@ fn sqlite_term_literal(term: &PreparedTerm) -> Option<&str> {
     (!literal.is_empty() && !literal.contains('\0')).then_some(literal)
 }
 
-fn sqlite_required_literal<'a>(query: &'a PreparedQuery<'_>) -> Option<&'a str> {
+fn required_literal<'a>(query: &'a PreparedQuery<'_>) -> Option<&'a str> {
     if query.fuzzy {
         return None;
     }
@@ -178,27 +173,32 @@ struct OwnedRankedHit {
 }
 
 impl OwnedRankedHit {
+    // SQLite index passes need the signed ID as the final stable tie-break.
+    fn key(&self) -> (i64, std::cmp::Reverse<Option<i64>>, usize, &str, i64) {
+        (
+            self.score,
+            std::cmp::Reverse(self.record.mtime),
+            self.record.path.len(),
+            &self.record.path,
+            self.record.id,
+        )
+    }
+
     fn compare_ref(&self, score: i64, record: &DbRecordRef<'_>) -> Ordering {
-        score
-            .cmp(&self.score)
-            .then_with(|| self.record.mtime.cmp(&record.mtime))
-            .then_with(|| record.path.len().cmp(&self.record.path.len()))
-            .then_with(|| record.path.cmp(&self.record.path))
-            // Full packed loads visit signed IDs in ascending order. SQLite
-            // prefix ranges have a different visit order, so encode that last
-            // stable tie explicitly rather than using the stream position.
-            .then_with(|| record.id.cmp(&self.record.id))
+        (
+            score,
+            std::cmp::Reverse(record.mtime),
+            record.path.len(),
+            record.path,
+            record.id,
+        )
+            .cmp(&self.key())
     }
 }
 
 impl Ord for OwnedRankedHit {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.score
-            .cmp(&other.score)
-            .then_with(|| other.record.mtime.cmp(&self.record.mtime))
-            .then_with(|| self.record.path.len().cmp(&other.record.path.len()))
-            .then_with(|| self.record.path.cmp(&other.record.path))
-            .then_with(|| self.record.id.cmp(&other.record.id))
+        self.key().cmp(&other.key())
     }
 }
 impl PartialOrd for OwnedRankedHit {
@@ -230,11 +230,7 @@ impl OwnedTopHits {
         if !query.matches_metadata(&record.kind, record.mtime, record.ext_lower) {
             return;
         }
-        let lowered = record
-            .path_lower
-            .filter(|path| !path.is_empty())
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| crate::unicode::fold_for_search(record.path));
+        let lowered = record.lowered_path();
         let Some(score) = query.rank_lowered(
             &lowered,
             record.basename_lower,
@@ -256,21 +252,7 @@ impl OwnedTopHits {
         // winner; the heap retains at most K complete results, never the scan.
         let hit = OwnedRankedHit {
             score,
-            record: FileRecord {
-                id: record.id,
-                path: record.path.to_owned(),
-                path_lower: lowered.into_owned(),
-                basename: record.basename.to_owned(),
-                basename_lower: record.basename_lower.to_owned(),
-                ext_lower: record.ext_lower.map(ToOwned::to_owned),
-                kind: record.kind,
-                size: record.size,
-                mtime: record.mtime,
-                ctime: record.ctime,
-                dev: record.dev,
-                inode: record.inode,
-                indexed_at: record.indexed_at,
-            },
+            record: record.into_record(lowered.into_owned()),
         };
         if self.hits.len() < self.limit {
             self.hits.push(hit);
@@ -397,29 +379,10 @@ impl Ord for PathView<'_> {
         {
             return self.suffix.cmp(other.suffix);
         }
-        let left = [self.prefix, self.suffix];
-        let right = [other.prefix, other.suffix];
-        let (mut l, mut r, mut lo, mut ro) = (0, 0, 0, 0);
-        loop {
-            while l < 2 && lo == left[l].len() {
-                l += 1;
-                lo = 0;
-            }
-            while r < 2 && ro == right[r].len() {
-                r += 1;
-                ro = 0;
-            }
-            if l == 2 || r == 2 {
-                return (r == 2).cmp(&(l == 2));
-            }
-            let length = (left[l].len() - lo).min(right[r].len() - ro);
-            let order = left[l][lo..lo + length].cmp(&right[r][ro..ro + length]);
-            if order != Ordering::Equal {
-                return order;
-            }
-            lo += length;
-            ro += length;
-        }
+        self.prefix
+            .iter()
+            .chain(self.suffix)
+            .cmp(other.prefix.iter().chain(other.suffix))
     }
 }
 impl PartialOrd for PathView<'_> {
@@ -507,6 +470,14 @@ impl<'a> TopHits<'a> {
         } else if self.hits.peek().is_some_and(|worst| hit < *worst) {
             *self.hits.peek_mut().unwrap() = hit;
         }
+    }
+
+    pub(crate) fn is_complete_below(&self, score_bound: i64) -> bool {
+        self.hits.len() == self.limit
+            && self
+                .hits
+                .peek()
+                .is_some_and(|worst| worst.score < score_bound)
     }
 
     pub(crate) fn finish(self) -> Vec<ScoredIndex> {
@@ -625,93 +596,28 @@ fn zero_byte_mask(word: u64) -> u64 {
 
 struct Finder {
     value: String,
-    skip: Option<Box<[usize; 256]>>,
-    prefix: Vec<usize>,
     short: ShortFinder,
 }
 
 impl Finder {
     fn new(value: String) -> Self {
-        let bytes = value.as_bytes();
-        let (skip, prefix) = if bytes.len() >= 8 {
-            let mut skip = Box::new([bytes.len(); 256]);
-            for (i, byte) in bytes[..bytes.len() - 1].iter().enumerate() {
-                skip[*byte as usize] = bytes.len() - i - 1;
-            }
-            let mut prefix = vec![0; bytes.len()];
-            for i in 1..bytes.len() {
-                let mut matched = prefix[i - 1];
-                while matched > 0 && bytes[i] != bytes[matched] {
-                    matched = prefix[matched - 1];
-                }
-                if bytes[i] == bytes[matched] {
-                    matched += 1;
-                }
-                prefix[i] = matched;
-            }
-            (Some(skip), prefix)
-        } else {
-            (None, Vec::new())
-        };
-        let short = ShortFinder::new(bytes);
         Self {
+            short: ShortFinder::new(&value.as_bytes()[..value.len().min(7)]),
             value,
-            skip,
-            prefix,
-            short,
         }
     }
 
     #[inline]
     fn find(&self, haystack: &str) -> Option<usize> {
-        match &self.skip {
-            None => self.short.find(haystack),
-            Some(skip) => self.find_long(haystack, skip),
+        let start = self.short.find(haystack)?;
+        // For long terms the short byte prefix can end inside a scalar.
+        // Confirm it once, then use the standard linear search on ambiguity.
+        if self.value.len() <= 7 || haystack.as_bytes()[start..].starts_with(self.value.as_bytes())
+        {
+            Some(start)
+        } else {
+            haystack.find(&self.value)
         }
-    }
-
-    fn find_long(&self, haystack: &str, skip: &[usize; 256]) -> Option<usize> {
-        let needle = self.value.as_bytes();
-        let haystack = haystack.as_bytes();
-        if needle.len() > haystack.len() {
-            return None;
-        }
-        let mut offset = 0;
-        let mut compared = 0usize;
-        let budget = haystack.len().saturating_mul(4);
-        while offset <= haystack.len() - needle.len() {
-            let mut i = needle.len();
-            while i > 0 && haystack[offset + i - 1] == needle[i - 1] {
-                i -= 1;
-                compared += 1;
-            }
-            if i == 0 {
-                return Some(offset);
-            }
-            compared += 1;
-            if compared > budget {
-                return self.linear_find(haystack);
-            }
-            offset += skip[haystack[offset + needle.len() - 1] as usize];
-        }
-        None
-    }
-
-    fn linear_find(&self, haystack: &[u8]) -> Option<usize> {
-        let needle = self.value.as_bytes();
-        let mut matched = 0;
-        for (i, byte) in haystack.iter().enumerate() {
-            while matched > 0 && *byte != needle[matched] {
-                matched = self.prefix[matched - 1];
-            }
-            if *byte == needle[matched] {
-                matched += 1;
-            }
-            if matched == needle.len() {
-                return Some(i + 1 - matched);
-            }
-        }
-        None
     }
 }
 
@@ -838,6 +744,34 @@ impl<'a> PreparedQuery<'a> {
         }
     }
 
+    /// Only a single plain term has the strict non-prefix bound of 250.
+    pub(crate) fn basename_prefix(&self) -> Option<&str> {
+        let [term] = self.terms.as_slice() else {
+            return None;
+        };
+        (!self.options.path_only && term.glob.is_none() && !term.finder.value.is_empty())
+            .then_some(term.finder.value.as_str())
+    }
+
+    pub(crate) fn plain_fuzzy(&self) -> Option<&str> {
+        if self.fuzzy && self.path_filters.is_empty() && self.excluded_path_filters.is_empty() {
+            self.basename_prefix()
+        } else {
+            None
+        }
+    }
+
+    /// AND terms and positive filters each require all their literal spans.
+    /// A fuzzy subsequence can skip arbitrary bytes between characters.
+    pub(crate) fn required_literals(&self) -> impl Iterator<Item = &str> {
+        self.terms
+            .iter()
+            .filter(|t| !self.fuzzy || self.options.path_only || t.glob.is_some())
+            .map(|t| &t.finder.value)
+            .chain(self.path_filters.iter().map(|f| &f.finder.value))
+            .flat_map(|text| text.split(['*', '?']))
+    }
+
     pub(crate) fn needs_text(&self) -> bool {
         self.needs_text
     }
@@ -936,9 +870,7 @@ impl<'a> PreparedQuery<'a> {
             } else if let Some(index) = term.finder.find(path) {
                 Some(550 + index.min(500) as i64)
             } else if self.fuzzy {
-                fuzzy_score(basename, token)
-                    .map(|value| value + 1_000)
-                    .or_else(|| fuzzy_score(path, token).map(|value| value + 1_900))
+                rank_subsequence(basename, path, token)
             } else {
                 None
             };
@@ -948,33 +880,33 @@ impl<'a> PreparedQuery<'a> {
     }
 }
 
+pub(crate) const PATH_FUZZY: i64 = 1_900;
+pub(crate) const NAME_FUZZY: i64 = 1_000;
+
+pub(crate) fn rank_subsequence(basename: &str, path: &str, token: &str) -> Option<i64> {
+    fuzzy_score(basename, token)
+        .map(|v| v + NAME_FUZZY)
+        .or_else(|| fuzzy_score(path, token).map(|v| v + PATH_FUZZY))
+}
+
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<i64> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-
-    let mut last_index: Option<i64> = None;
-    let mut gaps = 0i64;
-    let mut start = 0i64;
-    let mut needle_chars = needle.chars();
-    let mut current = needle_chars.next()?;
-
-    for (index, ch) in haystack.chars().enumerate() {
-        if ch == current {
-            if let Some(last) = last_index {
-                gaps += (index as i64 - last - 1).max(0);
-            } else {
-                start = index as i64;
-            }
-            last_index = Some(index as i64);
-            if let Some(next) = needle_chars.next() {
-                current = next;
-            } else {
-                return Some(start * 3 + gaps * 5 + needle.len() as i64);
-            }
+    // Consume each gap once. Only ASCII has the same byte and scalar offsets.
+    fn penalty<T: PartialEq>(
+        mut text: impl Iterator<Item = T>,
+        query: impl Iterator<Item = T>,
+    ) -> Option<i64> {
+        let mut cost = 0;
+        for (i, ch) in query.enumerate() {
+            cost += text.position(|c| c == ch)? as i64 * if i == 0 { 3 } else { 5 };
         }
+        Some(cost)
     }
-    None
+    let gaps = if haystack.is_ascii() && needle.is_ascii() {
+        penalty(haystack.bytes(), needle.bytes())
+    } else {
+        penalty(haystack.chars(), needle.chars())
+    };
+    Some(gaps? + needle.len() as i64)
 }
 
 fn has_glob_syntax(value: &str) -> bool {
@@ -1208,9 +1140,9 @@ mod tests {
                 "{text:?}"
             );
             if !prepared.fuzzy {
-                assert_eq!(sqlite_required_literal(&prepared), Some(literal));
+                assert_eq!(required_literal(&prepared), Some(literal));
             } else {
-                assert!(sqlite_required_literal(&prepared).is_none());
+                assert!(required_literal(&prepared).is_none());
             }
             let mut value = record(&"x".repeat(path_len));
             value.basename_lower = basename.into();
@@ -1786,15 +1718,9 @@ mod tests {
                     haystack.find(needle),
                     "{haystack:?} / {needle:?}"
                 );
-                if finder.skip.is_some() {
-                    assert_eq!(
-                        finder.linear_find(haystack.as_bytes()),
-                        haystack.find(needle)
-                    );
-                }
             }
         }
-        // Horspool otherwise degenerates on this input: exercise the linear guard.
+        // Retain the adversarial repetitive long-pattern case.
         let haystack = "a".repeat(100_000);
         let needle = format!("{}b{}", "a".repeat(64), "a".repeat(64));
         assert_eq!(
